@@ -43,6 +43,21 @@ object AiModelStore {
     private val _revision = MutableStateFlow(0L)
     val revision: StateFlow<Long> = _revision.asStateFlow()
 
+    /**
+     * 安装状态的内存快照。
+     *
+     * [isInstalled] / [installedSpecs] 每次都要读 installed.json 并对每个模型文件做
+     * `isFile` + `length()`。而标题/文件名的显示 helper 会在**组合期间（主线程）**
+     * 反复调用 [AiModelSelection.translationModelId]，文件树有几十上百个节点时，
+     * 等于在主线程做几十上百次同步磁盘 IO —— 这正是打开作品页慢的主因。
+     *
+     * 这里按 [revision] 做失效：安装/删除模型会 [bumpRevision]，快照随之重建；
+     * 稳定状态下所有查询都命中纯内存表。
+     */
+    private var installedSnapshotRevision = -1L
+    private var installedSnapshot: Map<String, Boolean> = emptyMap()
+    private var installedSpecsSnapshot: List<AiModelSpec> = emptyList()
+
     fun init(context: Context) {
         if (rootDir != null) return
         setRoot(File(context.applicationContext.filesDir, DIR))
@@ -51,6 +66,9 @@ object AiModelStore {
     internal fun initForTest(dir: File?) {
         setRoot(dir)
         _revision.value = 0
+        installedSnapshotRevision = -1L
+        installedSnapshot = emptyMap()
+        installedSpecsSnapshot = emptyList()
     }
 
     private fun setRoot(dir: File?) {
@@ -122,6 +140,41 @@ object AiModelStore {
         }
         val imported = if (kind == null || kind == AiModelKind.TRANSLATION) importedSpecs() else emptyList()
         return catalog + imported
+    }
+
+    /**
+     * 重建内存快照（仅当 [revision] 变化时）。安装 / 删除模型会 [bumpRevision]，
+     * 因此这里的磁盘 IO 只在这些低频操作后的首次查询发生。
+     */
+    private fun ensureInstalledSnapshot() {
+        if (installedSnapshotRevision == _revision.value) return
+        val all = installedSpecs()
+        installedSpecsSnapshot = all
+        installedSnapshot = all.associateBy({ it.id }) { true }
+        installedSnapshotRevision = _revision.value
+    }
+
+    /** 纯内存的安装状态查询（供组合期的高频调用使用） */
+    fun isInstalledCached(spec: AiModelSpec): Boolean {
+        ensureInstalledSnapshot()
+        return installedSnapshot[spec.id] == true
+    }
+
+    /** 纯内存的任意 id 安装状态查询（目录模型与本地导入都算） */
+    fun isInstalledIdCached(id: String): Boolean {
+        if (id.isBlank()) return false
+        ensureInstalledSnapshot()
+        return installedSnapshot[id] == true
+    }
+
+    /** 纯内存的已安装模型查询（供组合期的高频调用使用） */
+    fun installedSpecsCached(kind: AiModelKind? = null): List<AiModelSpec> {
+        ensureInstalledSnapshot()
+        return if (kind == null) {
+            installedSpecsSnapshot
+        } else {
+            installedSpecsSnapshot.filter { it.kind == kind }
+        }
     }
 
     /** 写入 installed.json 作为安装完成标志（先写 .tmp 再 rename） */

@@ -13,18 +13,18 @@ object AiModelSelection {
 
     fun translationModelId(): String = runCatching {
         val preferred = AiPrefs.translationModelId.value
-        if (preferred.isNotBlank() && AiModelStore.isInstalledId(preferred)) return preferred
+        if (preferred.isNotBlank() && AiModelStore.isInstalledIdCached(preferred)) return preferred
         val defaultSpec = AiModelCatalog.defaultOf(AiModelKind.TRANSLATION)
-        if (defaultSpec != null && AiModelStore.isInstalled(defaultSpec)) return defaultSpec.id
-        AiModelStore.installedSpecs(AiModelKind.TRANSLATION).firstOrNull()?.id.orEmpty()
+        if (defaultSpec != null && AiModelStore.isInstalledCached(defaultSpec)) return defaultSpec.id
+        AiModelStore.installedSpecsCached(AiModelKind.TRANSLATION).firstOrNull()?.id.orEmpty()
     }.getOrDefault("")
 
     fun asrModelId(): String = runCatching {
         val preferred = AiPrefs.asrModelId.value
-        if (preferred.isNotBlank() && AiModelStore.isInstalledId(preferred)) return preferred
+        if (preferred.isNotBlank() && AiModelStore.isInstalledIdCached(preferred)) return preferred
         val defaultSpec = AiModelCatalog.defaultOf(AiModelKind.ASR)
-        if (defaultSpec != null && AiModelStore.isInstalled(defaultSpec)) return defaultSpec.id
-        AiModelStore.installedSpecs(AiModelKind.ASR).firstOrNull()?.id.orEmpty()
+        if (defaultSpec != null && AiModelStore.isInstalledCached(defaultSpec)) return defaultSpec.id
+        AiModelStore.installedSpecsCached(AiModelKind.ASR).firstOrNull()?.id.orEmpty()
     }.getOrDefault("")
 
     fun translationInstalled(): Boolean = translationModelId().isNotBlank()
