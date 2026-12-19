@@ -1,20 +1,33 @@
-# ArcaneIntellect 本地 AI 原生库构建任务
+# ArcaneIntellect 本地 AI 模块任务仓库
 
-> 目标：为 Android App「ArcaneIntellect」（`com.arcaneintellect.app`）编译本地 AI 推理原生库
-> `libai_engine.so`，并把产物提交回本仓库，供主工程放入 `app/src/main/jniLibs/arm64-v8a/`。
+> 定位：本仓库是「本地 AI 模块」的自包含任务包，包含 **JNI 原生源码 + Kotlin 模块源码 + AIDL + 单测 + 设计稿**。
+> 当前任务：基于本仓库最新 JNI 源码（`59540ed`，Qwen3.5 非思考模式修复）**重新编译 `libai_engine.so`**，
+> 并把产物提交回 `out/arm64-v8a/`，供主工程集成。
 
 ## 背景
 
-主工程的 Kotlin/Compose 代码、单元测试（1034 个全绿）、Debug APK 构建均已通过。
-唯一缺少的是 **原生推理库**：`LlamaBridge.kt` / `SherpaBridge.kt` 通过 JNI 调用
-`libai_engine.so`。当前缺库时 App 正常编译运行，但 AI 翻译 / ASR 请求会优雅降级为不可用。
+主工程的 Kotlin/Compose 代码、单元测试（1034 个全绿）、Debug APK 构建均已通过，
+`libai_engine.so` 也已成功编译并集成过一次（`f038681`）。但真机验证发现
+**翻译结果「日文+中文混杂」**：根因是 GGUF 内嵌的 Qwen3.5 chat template 没有
+`enable_thinking` 分支，模型进入 `<think>` 思考模式，用日文分析吃光 maxTokens，
+译文只剩半截。
 
-本仓库包含：
-- `jni/llama_bridge.cpp` — llama.cpp JNI 薄封装（翻译）
-- `jni/sherpa_bridge.cpp` — sherpa-onnx JNI 薄封装（语音识别）
-- `jni/CMakeLists.txt` — 把它们与三方静态库链成 `libai_engine.so`
-- `reference/` — Kotlin 侧接口定义（`LlamaBridge.kt` / `SherpaBridge.kt` / `AiEngineService.kt`），**JNI 签名与返回值契约以此为准**
-- `fetch_vad.sh` — Silero VAD 模型下载脚本（已在 Windows 端下载成功，文件可直接用）
+- **JNI 侧修复**（已在本仓库 `jni/llama_bridge.cpp`，commit `59540ed`）：在 assistant 轮开头补空 think 块 `<think>\n\n</think>\n\n`，强制跳过思考。
+- **Kotlin 侧修复**（在本仓库 `module/kotlin/`，主工程已同步）：移除 `/no_think` 后缀（被模型当成待翻译文本）、提高 maxTokens 下限到 256。
+
+因此需要用**最新 JNI 源码重新编译 .so**，替换现有产物。
+
+## 仓库结构
+
+- `jni/` — JNI 源码（`llama_bridge.cpp` / `sherpa_bridge.cpp` / `CMakeLists.txt`），**以此为准编译 .so**
+- `module/kotlin/` — AI 模块 Kotlin 源码（18 + 4 个文件，含 engine 子目录），只读参考副本
+- `module/aidl/` — `IAiEngine.aidl`（主进程 ↔ `:ai` 进程契约）
+- `module/test/` — AI 模块单测（13 个测试类）
+- `docs/ai-local-design.md` — 设计稿（v3）
+- `assets/` — VAD 模型说明与第三方许可
+- `reference/` — 旧版 Kotlin 接口快照（已被 `module/kotlin/` 取代，仅留档）
+- `fetch_vad.sh` — VAD 下载脚本（VAD 已入库，无需执行）
+- `out/arm64-v8a/` — 产物目录（当前是旧版 .so，需替换）
 
 ## 环境与版本（已实测确定）
 
@@ -37,6 +50,7 @@
    - 设置环境变量 `SHERPA_ONNXRUNTIME_LIB_DIR=<静态包>/lib`、`SHERPA_ONNXRUNTIME_INCLUDE_DIR=<静态包>/include`
 4. **NNAPI 头文件冲突**：`ANDROID_PLATFORM=android-28` 时 `session.cc` 会 `#include "nnapi_provider_factory.h"`。若把 onnxruntime Android 动态包里的 `headers/` 整个加进 include 路径，会与静态包的 `onnxruntime_c_api.h` 重复定义。Windows 端尝试 `ANDROID_PLATFORM=android-26` 规避（此时条件 `__ANDROID_API__ >= 27` 不成立，不需要该头文件）。**另一台机器若内存充足可尝试只提取单个 `nnapi_provider_factory.h` 并打补丁，或直接用 API 26 保持与 Windows 端一致。**
 5. **内存不足**：14GB 机器 `-j 8` 会 OOM（clang 进程挂起，对象文件数停滞）。建议 `-j 2` 或 `-j 1`。
+6. **Qwen3.5 思考模式（本次修复的问题）**：部分 GGUF 内嵌旧版 chat template（无 `enable_thinking` 分支），模型在 assistant 轮直接进入 `<think>` 思考，用日文分析吃光 maxTokens，译文只剩半截 → 界面「日文+中文混杂」。`jni/llama_bridge.cpp` 已在 prompt 末尾强制补空 think 块（`59540ed`）；Kotlin 侧同步移除了 `/no_think` 并提高 maxTokens（见 `module/kotlin/.../AiEngineService.kt` 与 `AiPrompt.kt`）。**务必用最新 JNI 源码重编译，不要用旧版产物。**
 
 ## 任务步骤
 
@@ -67,28 +81,30 @@ cmake --build build/engine --target ai_engine -j2
 
 产物为 `build/engine/libai_engine.so`。发布时使用同一 NDK 的 `llvm-strip --strip-unneeded` 处理该库，并随包放入该 NDK 的 arm64 `libc++_shared.so`。
 
-### 5. 提交产物
-把 `libai_engine.so`（以及链入的 `libc++_shared.so`，若有）放到本仓库 `out/arm64-v8a/`，并提交：
-- `out/arm64-v8a/libai_engine.so`
-- `BUILD-INFO.txt`：记录 llama.cpp commit、sherpa-onnx tag、onnxruntime 版本、NDK 版本、每个 `.so` 的大小与 SHA-256
+### 5. 提交产物（本次任务核心）
+把新编译的 `libai_engine.so`（以及链入的 `libc++_shared.so`）覆盖到 `out/arm64-v8a/`，并提交：
+- `out/arm64-v8a/libai_engine.so`（think 修复版，替换旧产物）
+- `BUILD-INFO.txt`：更新 SHA-256 / 大小，并注明「Qwen3.5 非思考模式修复已包含」
 
 ### 6. 真机验证（M0，可选但强烈建议）
 用一台 arm64 Android 真机（骁龙 8 Gen 2 最佳）验证：
-- `LlamaBridge.available == true`
-- 下载 `Qwen3.5-0.8B Q4_0` 后短批翻译 < 3s、输出不含 `<think>`
+- 下载 `Qwen3.5-0.8B Q4_0`，翻译日文标题 → **输出应为纯简体中文，不再出现日文混杂**
+- 短批翻译 < 3s、输出不含 `<think>`
 - `SenseVoice-Small int8` 对 5 分钟日语音频返回带时间戳的 TSV
 
 ## 验收标准（完成定义）
 
-- [ ] `out/arm64-v8a/libai_engine.so` 已提交，SHA-256 记录在 `BUILD-INFO.txt`
+- [ ] `out/arm64-v8a/libai_engine.so` 已更新为 **think 修复版**（commit `59540ed` 的 JNI 源码编译），SHA-256 记录在 `BUILD-INFO.txt`
+- [ ] `BUILD-INFO.txt` 注明 Qwen3.5 非思考模式修复已包含
 - [ ] 用 `llvm-readelf -Ws libai_engine.so` 能查到 5 个 JNI 符号：
       `Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeLoad/nativeGenerate/nativeFree`、
       `Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeTranscribe/nativeCancelTranscribe`
-- [ ] 主工程把 `.so` 放入 `app/src/main/jniLibs/arm64-v8a/` 后，`assembleDebug` 仍 BUILD SUCCESSFUL
-- [ ] （可选）真机 AI 功能可用
+- [ ] 主工程把新 `.so` 放入 `app/src/main/jniLibs/arm64-v8a/` 后，`assembleDebug` 仍 BUILD SUCCESSFUL
+- [ ] （可选）真机翻译输出为纯简体中文，不再日文混杂
 
 ## 备注
 
-- Silero VAD 模型 `silero_vad.onnx`（643,854 字节，SHA-256 `9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6`）已在 Windows 端下载并放入主工程 `app/src/main/assets/vad/`，**另一台机器无需处理 VAD**。
+- Silero VAD 模型（643,854 字节）已随主工程入库，无需重复下载。
 - 模型权重（GGUF / ONNX）不随 APK 分发，由 App 内按需下载，无需在本任务处理。
-产物只需提交回本仓库即可；主工程集成由我（任务发起方）完成。
+- `module/` 下的 Kotlin / AIDL / 测试源码是**只读参考副本**（主工程当前版本）；主工程集成由任务发起方完成，不要改动这些文件（如需改请先沟通）。
+- 产物提交回本仓库即可；主工程集成由任务发起方完成。
