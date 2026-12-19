@@ -19,7 +19,7 @@ data class AiPromptItem(val id: Int, val text: String)
 object AiPrompt {
 
     /** 提示词版本：改动后已缓存的译文自动失效重翻（写入缓存记录） */
-    const val PROMPT_VERSION = 3
+    const val PROMPT_VERSION = 4
 
     /** 每批最大条数 */
     const val MAX_BATCH_ITEMS = 10

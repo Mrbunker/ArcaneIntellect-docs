@@ -40,6 +40,7 @@ object AiTranslateScheduler {
         val ownerKey: String,
         val text: String,
         val priority: Priority,
+        val titleTranslation: String? = null,
         val onResult: (String?) -> Unit
     )
 
@@ -77,16 +78,22 @@ object AiTranslateScheduler {
         val modelId = AiModelSelection.translationModelId()
         if (modelId.isBlank()) return
         if (AiTextStore.titleOf(work, modelId) != null) return
+        val title = AiTitleTranslation.split(src)
+        val translated = title.localTranslation()
         enqueue(
             Item(
                 key = "t|${work.id}|$modelId|$src",
                 modelId = modelId,
                 mode = AiPromptMode.SHORT,
                 ownerKey = "",
-                text = src,
+                text = title.body,
                 priority = Priority.INTERACTIVE,
+                titleTranslation = translated,
                 onResult = { dst ->
-                    if (!dst.isNullOrBlank()) AiTextStore.putTitle(work, src, dst, modelId)
+                    if (!dst.isNullOrBlank()) {
+                        val fullTitle = if (translated == null) dst + title.recording else dst
+                        AiTextStore.putTitle(work, src, fullTitle, modelId)
+                    }
                 }
             )
         )
@@ -268,6 +275,15 @@ object AiTranslateScheduler {
             finish(batch, null)
             return
         }
+        val pending = ArrayList<Item>(batch.size)
+        for (item in batch) {
+            val translation = item.titleTranslation
+            if (translation == null) pending.add(item) else deliver(item, translation)
+        }
+        if (pending.isNotEmpty()) translateWithModel(pending, modelId)
+    }
+
+    private suspend fun translateWithModel(batch: List<Item>, modelId: String) {
         val mode = batch.first().mode
         val items = batch.mapIndexed { i, item -> AiPromptItem(i + 1, item.text) }
         val ids = items.map { it.id }.toSet()
