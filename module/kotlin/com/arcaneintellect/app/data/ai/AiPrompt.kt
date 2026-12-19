@@ -1,5 +1,7 @@
 package com.arcaneintellect.app.data.ai
 
+import java.text.Normalizer
+
 /** 翻译提示模式：短文本（标题 / 文件名）与字幕台词 */
 enum class AiPromptMode { SHORT, LYRICS }
 
@@ -12,12 +14,12 @@ data class AiPromptItem(val id: Int, val text: String)
  * 设计稿 §6.2：
  *  - 短文本一次最多 8–12 条 / 约 400 字符；字幕按 8–12 行一批保留上下文；
  *  - 输入每行 `编号|原文`，要求模型输出保持相同编号与行数 `编号|译文`；
- *  - 解析失败（缺行 / 多出 / 空译文）返回 null，由调度器走重试回退链。
+ *  - 调度器保留可解析的译文，只重试失败行。
  */
 object AiPrompt {
 
     /** 提示词版本：改动后已缓存的译文自动失效重翻（写入缓存记录） */
-    const val PROMPT_VERSION = 2
+    const val PROMPT_VERSION = 3
 
     /** 每批最大条数 */
     const val MAX_BATCH_ITEMS = 10
@@ -28,9 +30,13 @@ object AiPrompt {
     /** 短文本批处理等待窗口（毫秒）：让同一屏的标题/文件名攒成一批 */
     const val BATCH_WINDOW_MS = 180L
 
-    const val SHORT_SYSTEM = "你是日语到简体中文的翻译。逐行翻译竖线后的日文，保留编号和竖线，只输出中文译文。示例：输入 1|耳元でささやく，输出 1|在耳边轻声说话。"
+    const val SHORT_SYSTEM = "将每行日语完整翻译成简体中文。保留编号，每行只写编号、竖线和译文。"
 
-    const val LYRICS_SYSTEM = "你是日语到简体中文的字幕翻译。逐行翻译竖线后的台词，保留编号和竖线，只输出中文译文。示例：输入 1|目を閉じて，输出 1|闭上眼睛。"
+    const val LYRICS_SYSTEM = "将每行日语字幕完整翻译成简体中文。保留编号，每行只写编号、竖线和译文。"
+
+    const val SINGLE_SYSTEM = "日译中。只输出一句简体中文译文。"
+
+    fun singleUserPrompt(text: String): String = "日文：${text.trim()}\n中文："
 
     fun systemPrompt(mode: AiPromptMode): String = when (mode) {
         AiPromptMode.SHORT -> SHORT_SYSTEM
@@ -68,34 +74,34 @@ object AiPrompt {
         output: String,
         expected: Set<Int>,
         originals: Map<Int, String> = emptyMap()
-    ): Map<Int, String>? {
-        if (expected.isEmpty()) return emptyMap()
-        val text = AiLang.stripThinking(output)
-        if (text.isBlank()) return null
+    ): Map<Int, String>? = parseRows(output, expected, originals).takeIf { it.keys == expected }
 
+    /** 按原编号返回可用行，漏行和回显行可以分别重试。 */
+    fun parseRows(
+        output: String,
+        expected: Set<Int>,
+        originals: Map<Int, String>
+    ): Map<Int, String> {
+        val text = AiLang.stripThinking(output)
         val result = LinkedHashMap<Int, String>()
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
             val parsed = parseNumberedLine(line) ?: continue
             val (id, value) = parsed
-            // 不在期望集合里的编号：可能是解释文字里的 "1." 之类，直接忽略？
-            // 设计稿要求「多出」也算失败，但真实输出里常有模型重复说明；
-            // 这里只收期望内的编号，最后再核对集合完整性与条数一致。
             if (id !in expected) continue
             if (id in result) continue // 同一编号重复出现：保留第一次
             val original = originals[id].orEmpty()
             val cleaned = cleanOutput(value, original)
-            if (cleaned.isEmpty()) return null // 空译文视同失败
+            if (cleaned.isEmpty()) continue
             result[id] = cleaned
         }
-        if (result.keys != expected) return null
         return result
     }
 
     /**
      * 单条重试时的宽松解析：优先按编号解析；若模型没带编号，
-     * 取第一行非空文本（去掉解释性的「译文：」前缀）。
+     * 接受单行文本（去掉解释性的「译文：」前缀）。
      */
     fun parseSingle(output: String, original: String): String? {
         val text = AiLang.stripThinking(output)
@@ -108,8 +114,8 @@ object AiPrompt {
             val cleaned = cleanOutput(parsed.second, original)
             return cleaned.ifEmpty { null }
         }
-        // 没有编号：取第一行，去掉常见前缀
-        var first = lines.first()
+        // 单句模式如输出多段解释，不应把开场白保存为译文。
+        var first = lines.singleOrNull() ?: return null
         for (prefix in listOf("译文：", "译文:", "翻译：", "翻译:", "中文：", "中文:")) {
             if (first.startsWith(prefix)) {
                 first = first.removePrefix(prefix).trim()
@@ -122,7 +128,27 @@ object AiPrompt {
 
     private fun cleanOutput(value: String, original: String): String {
         val cleaned = AiLang.cleanTranslation(value, original)
-        return if (cleaned == original.trim() && AiLang.needsTranslation(original)) "" else cleaned
+        if (!AiLang.needsTranslation(original)) return cleaned
+        val src = comparisonText(original)
+        val dst = comparisonText(cleaned)
+        if (dst.isEmpty() || src == dst) return ""
+        // 只有残留日语语法且绝大部分相邻字仍来自原句时才拦截，允许共用汉字及保留人名。
+        val copiedKana = hiraganaRun.findAll(dst).map { it.value }.filter { it in src }
+        val retainsJapanese = copiedKana.distinct().take(2).count() == 2 ||
+            japaneseGrammar.findAll(dst).any { it.value in src } ||
+            kanaOnly.matches(dst)
+        if (!retainsJapanese) return cleaned
+        val pairs = src.windowed(2).toSet()
+        val retained = dst.windowed(2).count { it in pairs }
+        return if (retained * 2 >= maxOf(src.length, dst.length) - 1) "" else cleaned
+    }
+
+    private val kanaOnly = Regex("[ぁ-ゖァ-ヺー]+")
+    private val hiraganaRun = Regex("[ぁ-ゖ]+")
+    private val japaneseGrammar = Regex("ながら|ました|ません|です|ます|して|した|いる|れる|から|まで|を|(?<=[一-龯])[のにはでがと](?=[一-龯])")
+
+    private fun comparisonText(text: String): String {
+        return Normalizer.normalize(text, Normalizer.Form.NFKC).filter { it.isLetterOrDigit() }
     }
 
     /** 匹配 `^\s*(\d+)\s*[|｜:：.、]\s*(.+)$`（手写扫描，避免正则方言差异） */

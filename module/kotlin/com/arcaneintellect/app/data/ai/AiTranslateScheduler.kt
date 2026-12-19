@@ -21,7 +21,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * - 批处理：同一模式的条目攒够窗口（[AiPrompt.BATCH_WINDOW_MS]）后合并成一次生成，
  *   短文本跨作品合并（最多 10 条 / 400 字符），字幕同一曲目内合并（保留上下文）；
  * - 去重：`待处理 + 在途 + 缓存命中 + 失败冷却（10 分钟）` 四重拦截，列表滚动不会重复入队；
- * - 回退链：整批解析失败 → 低温重试一次 → 拆单条重试 → 保留原文并记失败冷却。
+ * - 回退链：保留批内成功行 → 失败行逐条重试 → 保留原文并记失败冷却。
  *
  * 所有入口都是「即发即忘」的：界面只负责调用请求方法，结果通过 Store 的 revision 回流。
  */
@@ -280,29 +280,18 @@ object AiTranslateScheduler {
         val first = withTimeoutOrNull(GENERATE_TIMEOUT_MS) {
             AiEngineClient.generate(modelId, system, user, maxTokens, nCtx, 0.25f)
         }
-        var parsed = first?.let { AiPrompt.parseBatch(it, ids, originals) }
+        val parsed = first?.let { AiPrompt.parseRows(it, ids, originals) }.orEmpty()
+        for ((id, translation) in parsed) deliver(batch[id - 1], translation)
 
-        if (parsed == null && first != null) {
-            // 整批解析失败：低温重试一次
-            val retry = withTimeoutOrNull(GENERATE_TIMEOUT_MS) {
-                AiEngineClient.generate(modelId, system, user, maxTokens, nCtx, 0.1f)
+        for ((index, item) in batch.withIndex()) {
+            if (index + 1 in parsed) continue
+            val singleOut = withTimeoutOrNull(SINGLE_TIMEOUT_MS) {
+                AiEngineClient.generate(
+                    modelId, AiPrompt.SINGLE_SYSTEM, AiPrompt.singleUserPrompt(item.text),
+                    512, 2048, 0.1f
+                )
             }
-            parsed = retry?.let { AiPrompt.parseBatch(it, ids, originals) }
-        }
-
-        if (parsed != null) {
-            val map = parsed
-            batch.forEachIndexed { i, item -> deliver(item, map[i + 1]) }
-        } else {
-            // 拆成单条逐条重试（每条最多一次）；仍失败则保留原文并记冷却
-            for (item in batch) {
-                val singleUser = AiPrompt.userPrompt(listOf(AiPromptItem(1, item.text)))
-                val singleOut = withTimeoutOrNull(SINGLE_TIMEOUT_MS) {
-                    AiEngineClient.generate(modelId, system, singleUser, 512, 2048, 0.1f)
-                }
-                val dst = singleOut?.let { AiPrompt.parseSingle(it, item.text) }
-                deliver(item, dst)
-            }
+            deliver(item, singleOut?.let { AiPrompt.parseSingle(it, item.text) })
         }
     }
 

@@ -10,6 +10,29 @@ import org.junit.Test
 class AiPromptTest {
 
     @Test
+    fun `标点和宽度变化或残留原句的轻微改字应触发重试`() {
+        val src = "第３話：雨の音を聞きながら眠る"
+        for (copy in listOf("第3話 雨の音を聞きながら眠る！", "第3话：雨の音を听きながら眠る")) {
+            assertNull(AiPrompt.parseSingle(copy, src))
+            assertNull(AiPrompt.parseBatch("1|$copy", setOf(1), mapOf(1 to src)))
+        }
+        assertNull(AiPrompt.parseSingle("おやすみなさぃ", "おやすみなさい"))
+        assertNull(AiPrompt.parseSingle("今日はいい天气だね", "今日はいい天気だね"))
+        assertEquals("ミオ的声音", AiPrompt.parseSingle("ミオ的声音", "ミオの声"))
+        assertEquals("温泉旅馆", AiPrompt.parseSingle("温泉旅馆", "温泉の旅館"))
+        assertEquals("さくら的声音", AiPrompt.parseSingle("さくら的声音", "さくらの声"))
+    }
+
+    @Test
+    fun `部分回显或漏行时保留原编号上的合格译文`() {
+        val originals = mapOf(1 to "目を閉じて", 2 to "雨の音を聞く", 3 to "朝まで", 4 to "ありがとう")
+        val output = "4|谢谢\n2|雨の音を聞く！\n1|闭上眼睛"
+        assertEquals(mapOf(4 to "谢谢", 1 to "闭上眼睛"),
+            AiPrompt.parseRows(output, originals.keys, originals))
+        assertNull(AiPrompt.parseBatch(output, originals.keys, originals))
+    }
+
+    @Test
     fun `日文原样回显不得缓存为成功译文`() {
         val src = "雨の音を聞きながら眠る"
         assertNull(AiPrompt.parseBatch("1|$src", setOf(1), mapOf(1 to src)))
@@ -19,14 +42,14 @@ class AiPromptTest {
     }
 
     @Test
-    fun `systemPrompt 按模式返回并给出简体中文编号输出示例`() {
+    fun `systemPrompt 按模式返回并要求简体中文编号输出`() {
         val short = AiPrompt.systemPrompt(AiPromptMode.SHORT)
         val lyrics = AiPrompt.systemPrompt(AiPromptMode.LYRICS)
         assertTrue(lyrics.contains("字幕"))
         for (prompt in listOf(short, lyrics)) {
             assertTrue(prompt.contains("简体中文"))
-            assertTrue(prompt.contains("只输出中文译文"))
-            assertTrue(prompt.contains("输出 1|"))
+            assertTrue(prompt.contains("编号"))
+            assertTrue(prompt.contains("竖线"))
         }
         assertEquals(AiPrompt.SHORT_SYSTEM, short)
         assertEquals(AiPrompt.LYRICS_SYSTEM, lyrics)
@@ -131,6 +154,7 @@ class AiPromptTest {
         assertNull(AiPrompt.parseSingle("   \n ", "原文"))
         assertNull(AiPrompt.parseSingle("<think>只有思考</think>", "原文"))
         assertNull(AiPrompt.parseSingle("译文：", "原文"))
+        assertNull(AiPrompt.parseSingle("我来翻译：\n\n闭上眼睛", "目を閉じて"))
     }
 
     @Test
