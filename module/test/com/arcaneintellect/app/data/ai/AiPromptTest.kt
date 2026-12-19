@@ -10,13 +10,24 @@ import org.junit.Test
 class AiPromptTest {
 
     @Test
-    fun `systemPrompt 按模式返回且都要求不输出思考过程`() {
+    fun `日文原样回显不得缓存为成功译文`() {
+        val src = "雨の音を聞きながら眠る"
+        assertNull(AiPrompt.parseBatch("1|$src", setOf(1), mapOf(1 to src)))
+        assertNull(AiPrompt.parseSingle("1|$src", src))
+        assertNull(AiPrompt.parseSingle(src, src))
+        assertEquals("听着雨声入睡", AiPrompt.parseSingle("1|听着雨声入睡", src))
+    }
+
+    @Test
+    fun `systemPrompt 按模式返回并给出简体中文编号输出示例`() {
         val short = AiPrompt.systemPrompt(AiPromptMode.SHORT)
         val lyrics = AiPrompt.systemPrompt(AiPromptMode.LYRICS)
-        assertTrue(short.contains("标题"))
         assertTrue(lyrics.contains("字幕"))
-        assertTrue(short.contains("不要输出思考过程"))
-        assertTrue(lyrics.contains("不要输出思考过程"))
+        for (prompt in listOf(short, lyrics)) {
+            assertTrue(prompt.contains("简体中文"))
+            assertTrue(prompt.contains("只输出中文译文"))
+            assertTrue(prompt.contains("输出 1|"))
+        }
         assertEquals(AiPrompt.SHORT_SYSTEM, short)
         assertEquals(AiPrompt.LYRICS_SYSTEM, lyrics)
     }

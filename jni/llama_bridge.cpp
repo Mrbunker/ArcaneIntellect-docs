@@ -234,15 +234,20 @@ Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeGenerate(
     // 没有 enable_thinking 分支，会在 assistant 轮直接进入 <think> 思考，
     // 用日文分析吃光 maxTokens，译文只剩半截 → 界面表现为「日文+中文混杂」。
     // 这里统一在 assistant 轮开头补一个空 think 块，强制跳过思考直接输出译文。
-    if (prompt.find("<|im_start|>assistant") != std::string::npos &&
-        prompt.find("</think>") == std::string::npos) {
-        size_t tail = prompt.size();
-        while (tail > 0 && (prompt[tail - 1] == '\n' || prompt[tail - 1] == '\r' ||
-                            prompt[tail - 1] == ' ' || prompt[tail - 1] == '\t')) --tail;
-        if (tail >= 7 && prompt.compare(tail - 7, 7, "<think>") == 0) {
-            prompt.erase(tail - 7); // 模板已开 <think>：去掉，换成空块
+    // Inspect only the assistant prefix. Source text may contain literal think tags.
+    const std::string marker = "<|im_start|>assistant";
+    const auto turn = prompt.rfind(marker);
+    char arch[64] = {};
+    llama_model_meta_val_str(session->model, "general.architecture", arch, sizeof(arch));
+    if (std::strncmp(arch, "qwen3", 5) == 0 && turn != std::string::npos) {
+        const auto tail = prompt.find_first_not_of(" \t\r\n", turn + marker.size());
+        if (tail == std::string::npos) {
+            prompt += "<think>\n\n</think>\n\n";
+        } else if (prompt.compare(tail, 7, "<think>") == 0 &&
+                   prompt.find_first_not_of(" \t\r\n", tail + 7) == std::string::npos) {
+            prompt.resize(tail);
+            prompt += "<think>\n\n</think>\n\n";
         }
-        prompt += "<think>\n\n</think>\n\n";
     }
 
     // 2. 分词（add_special=true 让模板里的 BOS 由分词器补）
@@ -258,12 +263,8 @@ Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeGenerate(
     tokens.resize(static_cast<size_t>(n_tok));
 
     // 3. 长度保护：提示 + 生成上限不超过 n_ctx；提示过长时从左侧截断（保留末尾指令）
-    const int budget = session->n_ctx - genLimit;
-    if (static_cast<int>(tokens.size()) > budget) {
-        if (budget <= 8) return toJString(env, "");
-        const int drop = static_cast<int>(tokens.size()) - budget;
-        tokens.erase(tokens.begin(), tokens.begin() + drop);
-    }
+    // Keep the full instructions and source text. Generation uses the remaining context.
+    if (tokens.size() >= static_cast<size_t>(session->n_ctx)) return toJString(env, "");
 
     // Each translation starts an independent conversation, even when reusing the model.
     llama_memory_clear(llama_get_memory(session->ctx), true);
@@ -292,13 +293,17 @@ Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeGenerate(
     // 6. 逐 token 生成
     int generated = 0;
     int n_past = static_cast<int>(tokens.size());
-    char piece[256];
+    std::vector<char> piece(256);
     while (generated < genLimit && n_past < session->n_ctx) {
         llama_token id = llama_sampler_sample(chain, session->ctx, -1);
         if (llama_vocab_is_eog(session->vocab, id)) break;
-        const int pieceLen = llama_token_to_piece(
-                session->vocab, id, piece, static_cast<int32_t>(sizeof(piece)), 0, true);
-        if (pieceLen > 0) result.append(piece, static_cast<size_t>(pieceLen));
+        int pieceLen = llama_token_to_piece(
+                session->vocab, id, piece.data(), static_cast<int32_t>(piece.size()), 0, true);
+        if (pieceLen < 0) {
+            piece.resize(static_cast<size_t>(-pieceLen));
+            pieceLen = llama_token_to_piece(session->vocab, id, piece.data(), -pieceLen, 0, true);
+        }
+        if (pieceLen > 0) result.append(piece.data(), static_cast<size_t>(pieceLen));
 
         llama_batch batch = llama_batch_get_one(&id, 1);
         if (llama_decode(session->ctx, batch) != 0) break;

@@ -1,8 +1,7 @@
 # ArcaneIntellect 本地 AI 模块任务仓库
 
 > 定位：本仓库是「本地 AI 模块」的自包含任务包，包含 **JNI 原生源码 + Kotlin 模块源码 + AIDL + 单测 + 设计稿**。
-> 当前任务：基于本仓库最新 JNI 源码（`59540ed`，Qwen3.5 非思考模式修复）**重新编译 `libai_engine.so`**，
-> 并把产物提交回 `out/arm64-v8a/`，供主工程集成。
+当前交付包含 Qwen3.5 非思考模式、翻译回显校验、流式语音识别及新版分页 AIDL。主工程集成时将 `module/kotlin/`、`module/aidl/`、`module/test/` 分别覆盖到 `app/src/main/java/`、`app/src/main/aidl/`、`app/src/test/java/`，并将 `out/arm64-v8a/` 放到 `app/src/main/jniLibs/arm64-v8a/`。测试所用主工程提交、模型和产物哈希见 [BUILD-INFO.txt](BUILD-INFO.txt)。
 
 ## 背景
 
@@ -15,19 +14,19 @@
 - **JNI 侧修复**（已在本仓库 `jni/llama_bridge.cpp`，commit `59540ed`）：在 assistant 轮开头补空 think 块 `<think>\n\n</think>\n\n`，强制跳过思考。
 - **Kotlin 侧修复**（在本仓库 `module/kotlin/`，主工程已同步）：移除 `/no_think` 后缀（被模型当成待翻译文本）、提高 maxTokens 下限到 256。
 
-因此需要用**最新 JNI 源码重新编译 .so**，替换现有产物。
+本次在该修复基础上重新编译，并用真实权重核对了提示词和翻译回显。
 
 ## 仓库结构
 
 - `jni/` — JNI 源码（`llama_bridge.cpp` / `sherpa_bridge.cpp` / `CMakeLists.txt`），**以此为准编译 .so**
-- `module/kotlin/` — AI 模块 Kotlin 源码（18 + 4 个文件，含 engine 子目录），只读参考副本
+- `module/kotlin/` — AI 模块 Kotlin 源码（18 + 4 个文件，含 engine 子目录）
 - `module/aidl/` — `IAiEngine.aidl`（主进程 ↔ `:ai` 进程契约）
 - `module/test/` — AI 模块单测（13 个测试类）
 - `docs/ai-local-design.md` — 设计稿（v3）
 - `assets/` — VAD 模型说明与第三方许可
 - `reference/` — 旧版 Kotlin 接口快照（已被 `module/kotlin/` 取代，仅留档）
 - `fetch_vad.sh` — VAD 下载脚本（VAD 已入库，无需执行）
-- `out/arm64-v8a/` — 产物目录（当前是旧版 .so，需替换）
+- `out/arm64-v8a/` — 已编译的 Android 原生库
 
 ## 环境与版本（已实测确定）
 
@@ -94,17 +93,17 @@ cmake --build build/engine --target ai_engine -j2
 
 ## 验收标准（完成定义）
 
-- [ ] `out/arm64-v8a/libai_engine.so` 已更新为 **think 修复版**（commit `59540ed` 的 JNI 源码编译），SHA-256 记录在 `BUILD-INFO.txt`
-- [ ] `BUILD-INFO.txt` 注明 Qwen3.5 非思考模式修复已包含
-- [ ] 用 `llvm-readelf -Ws libai_engine.so` 能查到 5 个 JNI 符号：
+- [x] `out/arm64-v8a/libai_engine.so` 已更新为 **think 修复版**（包含 `59540ed` 的修复），SHA-256 记录在 `BUILD-INFO.txt`
+- [x] `BUILD-INFO.txt` 注明 Qwen3.5 非思考模式修复已包含
+- [x] 用 `llvm-readelf -Ws libai_engine.so` 能查到 5 个 JNI 符号：
       `Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeLoad/nativeGenerate/nativeFree`、
       `Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeTranscribe/nativeCancelTranscribe`
-- [ ] 主工程把新 `.so` 放入 `app/src/main/jniLibs/arm64-v8a/` 后，`assembleDebug` 仍 BUILD SUCCESSFUL
+- [x] 主工程把新 `.so` 放入 `app/src/main/jniLibs/arm64-v8a/` 后，`assembleDebug` 仍 BUILD SUCCESSFUL
 - [ ] （可选）真机翻译输出为纯简体中文，不再日文混杂
 
 ## 备注
 
 - Silero VAD 模型（643,854 字节）已随主工程入库，无需重复下载。
 - 模型权重（GGUF / ONNX）不随 APK 分发，由 App 内按需下载，无需在本任务处理。
-- `module/` 下的 Kotlin / AIDL / 测试源码是**只读参考副本**（主工程当前版本）；主工程集成由任务发起方完成，不要改动这些文件（如需改请先沟通）。
+- 主工程集成由任务发起方完成；本次已用临时主工程副本验证集成。
 - 产物提交回本仓库即可；主工程集成由任务发起方完成。

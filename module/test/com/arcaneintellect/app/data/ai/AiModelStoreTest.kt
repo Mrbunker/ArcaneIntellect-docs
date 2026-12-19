@@ -64,6 +64,47 @@ class AiModelStoreTest {
         assertEquals(File(tmp.root, "ab"), AiModelStore.modelDir("a/b"))
     }
 
+    @Test
+    fun `清洗后的空目录和点目录不能用于模型删除`() {
+        val marker = File(tmp.root, "keep").apply { writeText("ok") }
+        for (id in listOf("", " / ", ".", "..", "/../")) {
+            assertEquals(null, AiModelStore.modelDir(id))
+            AiModelStore.delete(id)
+            assertTrue(marker.isFile)
+        }
+    }
+
+    @Test
+    fun `校验失败切换镜像且只接收正确的续传范围`() = kotlinx.coroutines.runBlocking {
+        val part = File(tmp.root, "model.part").apply { writeText("ab") }
+        val expected = File(tmp.root, "expected").apply { writeText("abcdef") }
+        java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 5000
+            val ranges = mutableListOf<String?>()
+            val responder = java.util.concurrent.FutureTask {
+                for (i in 0..2) server.accept().use { socket ->
+                    val headers = socket.getInputStream().bufferedReader().lineSequence()
+                        .takeWhile { it.isNotEmpty() }.toList()
+                    ranges += headers.firstOrNull { it.startsWith("Range:", ignoreCase = true) }
+                        ?.substringAfter(':')?.trim()
+                    val response = when (i) {
+                        0 -> "206 Partial Content\r\nContent-Range: bytes 1-4/6\r\nContent-Length: 4\r\n\r\ncdef"
+                        1 -> "200 OK\r\nContent-Length: 6\r\n\r\nxxxxxx"
+                        else -> "200 OK\r\nContent-Length: 6\r\n\r\nabcdef"
+                    }
+                    socket.getOutputStream().write("HTTP/1.1 $response".toByteArray())
+                }
+            }
+            Thread(responder).apply { isDaemon = true }.start()
+            val urls = (0..2).map { "http://127.0.0.1:${server.localPort}/$it" }
+            val spec = AiModelFile("model", 6L, AiModelStore.sha256(expected), urls)
+            AiModelDownloader.downloadOne(spec, part, {}, {})
+            responder.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(listOf("bytes=2-", "bytes=2-", null), ranges)
+            assertEquals("abcdef", part.readText())
+        }
+    }
+
     // ─────────────────────────── 安装判定 ───────────────────────────
 
     @Test

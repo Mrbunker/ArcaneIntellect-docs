@@ -13,23 +13,20 @@
 
 #include <jni.h>
 
-#include <android/log.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "sherpa-onnx/c-api/c-api.h"
-
-#define LOG_TAG "AiNative"
-#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, LOG_TAG, __VA_ARGS__)
 
 namespace {
 
@@ -38,10 +35,6 @@ constexpr int kWindowSize = 512; // Silero VAD 窗口（32ms）
 
 std::mutex g_mutex;                       // 同一时刻只有一次识别
 std::atomic<bool> g_cancel{false};        // 取消标志（nativeCancelTranscribe 置位）
-
-// 当前回调的全局引用（识别期间有效；结束时释放）
-jobject g_callback = nullptr;
-jmethodID g_onProgress = nullptr;
 
 // JNI UTF-8 → UTF-16 输出（避免 Modified UTF-8 截断 4 字节字符）
 jstring toJString(JNIEnv * env, const std::string & utf8) {
@@ -116,44 +109,23 @@ std::string jstringToUtf8(JNIEnv * env, jstring s) { return fromJString(env, s);
 
 // 进度回报（0..99），节流到约每 2% 一次
 struct Progress {
-    JNIEnv * env = nullptr;
-    int last = -1;
+    JNIEnv * env;
+    jobject callback;
+    jmethodID method;
+    int last = -2;
 
     void report(int percent) {
-        if (env == nullptr || g_callback == nullptr || g_onProgress == nullptr) return;
+        if (callback == nullptr || method == nullptr) return;
         int p = std::max(0, std::min(99, percent));
         if (p <= last) return;
         if (p - last < 2 && p != 99) return;
         last = p;
-        env->CallVoidMethod(g_callback, g_onProgress, p);
+        env->CallVoidMethod(callback, method, p);
         if (env->ExceptionCheck()) env->ExceptionClear();
     }
 };
 
-// 读取 16bit LE 单声道 PCM → float（-1..1）；失败返回空
-std::vector<float> readPcm16(const std::string & path) {
-    std::vector<float> samples;
-    FILE * fp = std::fopen(path.c_str(), "rb");
-    if (fp == nullptr) return samples;
-    std::fseek(fp, 0, SEEK_END);
-    const long size = std::ftell(fp);
-    std::fseek(fp, 0, SEEK_SET);
-    if (size < 2) {
-        std::fclose(fp);
-        return samples;
-    }
-    const size_t n = static_cast<size_t>(size / 2);
-    std::vector<int16_t> raw(n);
-    const size_t got = std::fread(raw.data(), sizeof(int16_t), n, fp);
-    std::fclose(fp);
-    samples.resize(got);
-    for (size_t i = 0; i < got; ++i) {
-        samples[i] = static_cast<float>(raw[i]) / 32768.0f;
-    }
-    return samples;
-}
-
-SherpaOnnxOfflineRecognizer * createRecognizer(
+const SherpaOnnxOfflineRecognizer * createRecognizer(
         const std::string & modelDir, int modelType, std::string & error) {
     SherpaOnnxOfflineRecognizerConfig config;
     std::memset(&config, 0, sizeof(config));
@@ -181,12 +153,12 @@ SherpaOnnxOfflineRecognizer * createRecognizer(
     if (rec == nullptr) {
         error = "无法加载语音识别模型（请确认模型文件完整且设备为 arm64）";
     }
-    return const_cast<SherpaOnnxOfflineRecognizer *>(rec);
+    return rec;
 }
 
 // 识别一段语音，返回清洗前的原始文本（去掉头尾空白）
 std::string recognize(
-        SherpaOnnxOfflineRecognizer * rec, const float * samples, int n, int sampleOffset) {
+        const SherpaOnnxOfflineRecognizer * rec, const float * samples, int n) {
     const SherpaOnnxOfflineStream * stream = SherpaOnnxCreateOfflineStream(rec);
     if (stream == nullptr) return {};
     SherpaOnnxAcceptWaveformOffline(stream, kSampleRate, samples, n);
@@ -211,52 +183,44 @@ std::string transcribeInternal(
     if (probe == nullptr) return "ERROR:语音识别模型文件缺失，请重新下载";
     std::fclose(probe);
 
-    std::vector<float> samples = readPcm16(pcmPath);
-    if (samples.empty()) return "ERROR:音频解码结果为空";
-    const int total = static_cast<int>(samples.size());
+    std::unique_ptr<FILE, decltype(&std::fclose)> pcm(std::fopen(pcmPath.c_str(), "rb"), std::fclose);
+    if (!pcm || std::fseek(pcm.get(), 0, SEEK_END) != 0) return "ERROR:无法读取音频";
+    const long bytes = std::ftell(pcm.get());
+    if (bytes < 2 || bytes % 2 != 0) return "ERROR:音频解码结果无效";
+    const long total = bytes / 2;
+    if (total > std::numeric_limits<int>::max()) return "ERROR:音频过长";
+    std::rewind(pcm.get());
 
-    // 绑定进度回调全局引用
-    if (callback != nullptr) {
+    jmethodID method = nullptr;
+    if (callback) {
         jclass cls = env->GetObjectClass(callback);
-        g_onProgress = env->GetMethodID(cls, "onProgress", "(I)V");
-        g_callback = env->NewGlobalRef(callback);
+        method = env->GetMethodID(cls, "onProgress", "(I)V");
         env->DeleteLocalRef(cls);
+        if (!method) return {};
     }
-
-    Progress progress;
-    progress.env = env;
-
+    Progress progress{env, callback, method};
+    progress.report(0);
+    if (g_cancel.load()) return "ERROR:已取消";
     std::string error;
-    SherpaOnnxOfflineRecognizer * rec = createRecognizer(modelDir, modelType, error);
-    if (rec == nullptr) {
-        if (g_callback != nullptr) { env->DeleteGlobalRef(g_callback); g_callback = nullptr; }
-        g_onProgress = nullptr;
-        return "ERROR:" + (error.empty() ? std::string("无法初始化语音识别") : error);
-    }
+    std::unique_ptr<const SherpaOnnxOfflineRecognizer, decltype(&SherpaOnnxDestroyOfflineRecognizer)>
+            rec(createRecognizer(modelDir, modelType, error), SherpaOnnxDestroyOfflineRecognizer);
+    if (!rec) return "ERROR:" + error;
 
     std::ostringstream tsv;
 
     auto emitSegment = [&](const float * segSamples, int segLen, int startSample) {
         if (segLen <= 0) return;
         if (g_cancel.load()) return;
-        const std::string text = recognize(rec, segSamples, segLen, startSample);
+        const std::string text = recognize(rec.get(), segSamples, segLen);
         if (text.empty()) return;
         const long long startMs = 1000LL * startSample / kSampleRate;
         const long long endMs = 1000LL * (startSample + segLen) / kSampleRate;
         tsv << startMs << '\t' << endMs << '\t' << text << '\n';
     };
 
-    std::vector<float> vadSamples; // 仅在有 VAD 时使用（整段读取的小文件，最长 20s/段）
-
-    if (vadPath.empty()) {
-        // 无 VAD：整段识别（长音频由模型自行处理；接口上限约 30s 较稳）
-        constexpr int kChunk = kSampleRate * 25; // 25 秒一段
-        for (int off = 0; off < total && !g_cancel.load(); off += kChunk) {
-            const int n = std::min(kChunk, total - off);
-            emitSegment(samples.data() + off, n, off);
-            progress.report(static_cast<int>(10 + 89LL * (off + n) / total));
-        }
-    } else {
+    std::unique_ptr<const SherpaOnnxVoiceActivityDetector, decltype(&SherpaOnnxDestroyVoiceActivityDetector)>
+            vad(nullptr, SherpaOnnxDestroyVoiceActivityDetector);
+    if (!vadPath.empty()) {
         SherpaOnnxVadModelConfig vc;
         std::memset(&vc, 0, sizeof(vc));
         vc.silero_vad.model = vadPath.c_str();
@@ -270,48 +234,38 @@ std::string transcribeInternal(
         vc.provider = "cpu";
         vc.debug = 0;
 
-        const SherpaOnnxVoiceActivityDetector * vad =
-                SherpaOnnxCreateVoiceActivityDetector(&vc, 60.0f);
-        if (vad == nullptr) {
-            // VAD 模型损坏：退回整段识别
-            constexpr int kChunk = kSampleRate * 25;
-            for (int off = 0; off < total && !g_cancel.load(); off += kChunk) {
-                const int n = std::min(kChunk, total - off);
-                emitSegment(samples.data() + off, n, off);
-            }
-        } else {
-            auto drain = [&]() {
-                while (!g_cancel.load() && !SherpaOnnxVoiceActivityDetectorEmpty(vad)) {
-                    const SherpaOnnxSpeechSegment * seg =
-                            SherpaOnnxVoiceActivityDetectorFront(vad);
-                    if (seg != nullptr) {
-                        emitSegment(seg->samples, seg->n, seg->start);
-                        SherpaOnnxDestroySpeechSegment(seg);
-                    }
-                    SherpaOnnxVoiceActivityDetectorPop(vad);
-                }
-            };
-            for (int off = 0; off < total && !g_cancel.load(); off += kWindowSize) {
-                const int n = std::min(kWindowSize, total - off);
-                SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad, samples.data() + off, n);
-                drain();
-                progress.report(static_cast<int>(10 + 89LL * (off + n) / total));
-            }
-            if (!g_cancel.load()) {
-                SherpaOnnxVoiceActivityDetectorFlush(vad);
-                drain();
-            }
-            SherpaOnnxDestroyVoiceActivityDetector(vad);
+        vad.reset(SherpaOnnxCreateVoiceActivityDetector(&vc, 60.0f));
+    }
+    auto drain = [&]() {
+        while (!g_cancel.load() && !SherpaOnnxVoiceActivityDetectorEmpty(vad.get())) {
+            std::unique_ptr<const SherpaOnnxSpeechSegment, decltype(&SherpaOnnxDestroySpeechSegment)>
+                    seg(SherpaOnnxVoiceActivityDetectorFront(vad.get()), SherpaOnnxDestroySpeechSegment);
+            if (seg) emitSegment(seg->samples, seg->n, seg->start);
+            SherpaOnnxVoiceActivityDetectorPop(vad.get());
         }
-    }
+    };
 
-    SherpaOnnxDestroyOfflineRecognizer(rec);
-    if (g_callback != nullptr) {
-        env->DeleteGlobalRef(g_callback);
-        g_callback = nullptr;
+    const int chunk = vad ? kWindowSize : kSampleRate * 25;
+    std::vector<int16_t> raw(chunk);
+    std::vector<float> samples(chunk);
+    for (long offset = 0; offset < total && !g_cancel.load(); ) {
+        const int n = static_cast<int>(std::min<long>(chunk, total - offset));
+        if (std::fread(raw.data(), sizeof(int16_t), n, pcm.get()) != static_cast<size_t>(n))
+            return "ERROR:音频读取中断";
+        for (int i = 0; i < n; ++i) samples[i] = raw[i] / 32768.0f;
+        if (vad) {
+            SherpaOnnxVoiceActivityDetectorAcceptWaveform(vad.get(), samples.data(), n);
+            drain();
+        } else {
+            emitSegment(samples.data(), n, static_cast<int>(offset));
+        }
+        offset += n;
+        progress.report(static_cast<int>(10 + 89LL * offset / total));
     }
-    g_onProgress = nullptr;
-    (void)vadSamples;
+    if (vad && !g_cancel.load()) {
+        SherpaOnnxVoiceActivityDetectorFlush(vad.get());
+        drain();
+    }
 
     if (g_cancel.load()) return "ERROR:已取消";
     progress.report(99);

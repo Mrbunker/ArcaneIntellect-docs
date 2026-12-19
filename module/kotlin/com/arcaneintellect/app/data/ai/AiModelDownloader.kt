@@ -1,10 +1,10 @@
 package com.arcaneintellect.app.data.ai
 
 import android.content.Context
-import android.os.StatFs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStream
+import kotlinx.coroutines.flow.update
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
@@ -60,29 +60,31 @@ object AiModelDownloader {
     private val _states = MutableStateFlow<Map<String, DownloadState>>(emptyMap())
     val states: StateFlow<Map<String, DownloadState>> = _states.asStateFlow()
 
+    @Synchronized
     fun start(context: Context, spec: AiModelSpec) {
-        val app = context.applicationContext
-        if (jobs[spec.id]?.isActive == true) return
+        AiModelStore.init(context.applicationContext)
+        if (jobs.containsKey(spec.id)) return
         setState(spec.id, DownloadState.Idle)
-        val job = scope.launch {
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                runDownload(app, spec)
+                runDownload(spec)
             } catch (e: CancellationException) {
                 // 取消：保留 .part 续传，状态回到 Idle
                 setState(spec.id, DownloadState.Idle)
                 throw e
             } catch (e: Throwable) {
                 setState(spec.id, DownloadState.Failed(spec.id, e.message ?: "下载失败"))
-            } finally {
-                jobs.remove(spec.id)
             }
         }
         jobs[spec.id] = job
+        job.invokeOnCompletion { jobs.remove(spec.id, job) }
+        job.start()
     }
 
     /** 取消下载：保留已下载的 `.part` 供续传 */
+    @Synchronized
     fun cancel(specId: String) {
-        jobs.remove(specId)?.cancel()
+        jobs[specId]?.cancel()
         setState(specId, DownloadState.Idle)
     }
 
@@ -94,20 +96,12 @@ object AiModelDownloader {
     }
 
     private fun setState(id: String, state: DownloadState) {
-        _states.value = _states.value + (id to state)
+        _states.update { it + (id to state) }
     }
 
-    private suspend fun runDownload(context: Context, spec: AiModelSpec) {
+    private suspend fun runDownload(spec: AiModelSpec) {
         val dir = AiModelStore.modelDir(spec.id) ?: error("模型目录尚未初始化")
         dir.mkdirs()
-
-        // 空间预检：所需大小 + 200MB 余量
-        val required = spec.totalBytes + FREE_SPACE_MARGIN
-        val free = runCatching { StatFs(dir.absolutePath).availableBytes }.getOrDefault(Long.MAX_VALUE)
-        if (free < required) {
-            setState(spec.id, DownloadState.Failed(spec.id, "存储空间不足，需要约 ${formatMb(required)}"))
-            return
-        }
 
         val total = spec.totalBytes.coerceAtLeast(1L)
         var completed = 0L
@@ -127,52 +121,20 @@ object AiModelDownloader {
                 spec.id,
                 DownloadState.Running(spec.id, completed / total.toFloat(), completed, total, index, spec.files.size)
             )
-            downloadOne(spec, file, part, completed, total, index) { done ->
-                setState(
-                    spec.id,
-                    DownloadState.Running(
-                        spec.id,
-                        ((completed + done) / total.toFloat()).coerceIn(0f, 1f),
-                        completed + done,
-                        total,
-                        index,
-                        spec.files.size
-                    )
-                )
+            downloadOne(file, part, onVerify = {
+                setState(spec.id, DownloadState.Verifying(spec.id))
+            }) { done ->
+                setState(spec.id, DownloadState.Running(
+                    spec.id, ((completed + done) / total.toFloat()).coerceIn(0f, 1f),
+                    completed + done, total, index, spec.files.size
+                ))
             }
-
-            setState(spec.id, DownloadState.Verifying(spec.id))
-            val ok = AiModelStore.verifyFile(part, file.sizeBytes, file.sha256)
-            if (!ok) {
-                // 校验失败：删掉坏文件重下一次（仅重试一次）
-                part.delete()
-                downloadOne(spec, file, part, completed, total, index) { done ->
-                    setState(
-                        spec.id,
-                        DownloadState.Running(
-                            spec.id,
-                            ((completed + done) / total.toFloat()).coerceIn(0f, 1f),
-                            completed + done,
-                            total,
-                            index,
-                            spec.files.size
-                        )
-                    )
-                }
-                if (!AiModelStore.verifyFile(part, file.sizeBytes, file.sha256)) {
-                    part.delete()
-                    setState(spec.id, DownloadState.Failed(spec.id, "文件校验失败，请重试或更换下载源"))
-                    return
-                }
-            }
-            if (target.exists()) target.delete()
-            if (!part.renameTo(target)) {
-                part.copyTo(target, overwrite = true)
-                part.delete()
-            }
+            currentCoroutineContext().ensureActive()
+            check(part.renameTo(target)) { "无法安装已校验的模型文件" }
             completed += file.sizeBytes
         }
 
+        currentCoroutineContext().ensureActive()
         AiModelStore.markInstalled(spec)
         // 安装完成：若是 ASR 模型，按规则自动打开「自动识别无字幕曲目」
         if (spec.kind == AiModelKind.ASR) {
@@ -188,20 +150,22 @@ object AiModelDownloader {
      * 下载一个文件：按 URL 顺序尝试，支持 Range 续传（`.part` 已有字节）。
      * 单个来源失败自动换下一个；全部失败抛出异常（`.part` 保留）。
      */
-    private suspend fun downloadOne(
-        spec: AiModelSpec,
+    internal suspend fun downloadOne(
         file: AiModelFile,
         part: File,
-        completedBefore: Long,
-        totalBytes: Long,
-        fileIndex: Int,
+        onVerify: () -> Unit,
         onProgress: (Long) -> Unit
     ) {
         var lastError: String = "没有可用的下载源"
         for (url in file.urls) {
             currentCoroutineContext().ensureActive()
-            val offset = resumeOffset(part, file.sizeBytes)
-            if (offset >= file.sizeBytes && file.sizeBytes > 0) return
+            var offset = resumeOffset(part, file.sizeBytes)
+            if (offset == file.sizeBytes && offset > 0) {
+                onVerify()
+                if (AiModelStore.verifyFile(part, file.sizeBytes, file.sha256)) return
+                check(part.delete()) { "无法清理损坏的下载文件" }
+                offset = 0
+            }
             val conn = (runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull())
                 ?: continue
             try {
@@ -217,36 +181,50 @@ object AiModelDownloader {
                 }
                 // 服务器忽略了 Range：从 0 重下
                 val append = code == HttpURLConnection.HTTP_PARTIAL && offset > 0
+                if (code == HttpURLConnection.HTTP_PARTIAL &&
+                    conn.getHeaderField("Content-Range")?.startsWith("bytes $offset-") != true) {
+                    lastError = "下载源返回了错误的续传位置"
+                    continue
+                }
                 val startOffset = if (append) offset else 0L
                 if (!append && part.exists()) part.delete()
-                val input: InputStream = conn.inputStream
+                val required = file.sizeBytes - startOffset + FREE_SPACE_MARGIN
+                if (part.parentFile!!.usableSpace < required)
+                    error("存储空间不足，需要约 ${formatMb(required)}")
                 var written = startOffset
                 var lastNotify = 0L
-                FileOutputStream(part, append).use { out ->
-                    val buf = ByteArray(128 * 1024)
-                    while (true) {
-                        currentCoroutineContext().ensureActive()
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        if (file.sizeBytes > 0 && written + n > file.sizeBytes) {
-                            // 超出预期大小：数据不对，丢弃换源
-                            throw IllegalStateException("数据长度超出预期")
-                        }
-                        out.write(buf, 0, n)
-                        written += n
-                        val now = System.currentTimeMillis()
-                        if (now - lastNotify > 120) {
-                            lastNotify = now
-                            onProgress(written)
+                conn.inputStream.use { input ->
+                    FileOutputStream(part, append).use { out ->
+                        val buf = ByteArray(128 * 1024)
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            if (file.sizeBytes > 0 && written + n > file.sizeBytes) {
+                                // 超出预期大小：数据不对，丢弃换源
+                                throw IllegalStateException("数据长度超出预期")
+                            }
+                            out.write(buf, 0, n)
+                            written += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastNotify > 120) {
+                                lastNotify = now
+                                onProgress(written)
+                            }
                         }
                     }
                 }
-                input.close()
                 onProgress(written)
                 if (file.sizeBytes > 0 && written != file.sizeBytes) {
                     lastError = "文件大小不符（$written / ${file.sizeBytes}）"
-                    // 大小不符：删掉 .part 换源重来
-                    part.delete()
+                    // 短响应保留已有字节，由下一个源继续续传。
+                    continue
+                }
+                currentCoroutineContext().ensureActive()
+                onVerify()
+                if (!AiModelStore.verifyFile(part, file.sizeBytes, file.sha256)) {
+                    check(part.delete()) { "无法清理校验失败的模型文件" }
+                    lastError = "模型文件校验失败"
                     continue
                 }
                 return

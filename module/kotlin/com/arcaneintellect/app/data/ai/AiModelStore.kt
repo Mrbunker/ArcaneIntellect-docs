@@ -2,6 +2,7 @@ package com.arcaneintellect.app.data.ai
 
 import android.content.Context
 import android.net.Uri
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,7 +60,9 @@ object AiModelStore {
 
     private fun root(): File? = rootDir
 
-    fun modelDir(id: String): File? = root()?.let { File(it, sanitizeId(id)) }
+    fun modelDir(id: String): File? = root()?.let { root ->
+        sanitizeId(id).takeIf { it.isNotEmpty() && it != "." && it != ".." }?.let { File(root, it) }
+    }
 
     /** 翻译模型权重文件（固定 `model.gguf`） */
     fun ggufFile(id: String): File? = modelDir(id)?.let { File(it, "model.gguf") }
@@ -123,39 +126,36 @@ object AiModelStore {
 
     /** 写入 installed.json 作为安装完成标志（先写 .tmp 再 rename） */
     fun markInstalled(spec: AiModelSpec, imported: Boolean = false) {
-        val dir = modelDir(spec.id) ?: return
-        runCatching {
-            dir.mkdirs()
-            val json = JSONObject().apply {
-                put("id", spec.id)
-                put("version", spec.version)
-                put("installedAt", System.currentTimeMillis())
-                if (imported) {
-                    put("imported", true)
-                    put("name", spec.name)
-                    put("licenseName", spec.licenseName)
-                }
-                put(
-                    "files",
-                    JSONArray().apply {
-                        spec.files.forEach { f ->
-                            put(
-                                JSONObject().apply {
-                                    put("name", f.name)
-                                    put("size", f.sizeBytes)
-                                    put("sha256", f.sha256)
-                                }
-                            )
-                        }
+        val dir = modelDir(spec.id) ?: error("模型目录无效")
+        dir.mkdirs()
+        val json = JSONObject().apply {
+            put("id", spec.id)
+            put("version", spec.version)
+            put("installedAt", System.currentTimeMillis())
+            if (imported) {
+                put("imported", true)
+                put("name", spec.name)
+                put("licenseName", spec.licenseName)
+            }
+            put(
+                "files",
+                JSONArray().apply {
+                    spec.files.forEach { f ->
+                        put(
+                            JSONObject().apply {
+                                put("name", f.name)
+                                put("size", f.sizeBytes)
+                                put("sha256", f.sha256)
+                            }
+                        )
                     }
-                )
-            }.toString()
-            val tmp = File(dir, "$INSTALLED_JSON.tmp")
-            tmp.writeText(json, Charsets.UTF_8)
-            val target = File(dir, INSTALLED_JSON)
-            if (target.exists()) target.delete()
-            tmp.renameTo(target)
-        }
+                }
+            )
+        }.toString()
+        val tmp = File(dir, "$INSTALLED_JSON.tmp")
+        tmp.writeText(json, Charsets.UTF_8)
+        val target = File(dir, INSTALLED_JSON)
+        check(tmp.renameTo(target)) { "无法保存模型安装清单" }
         bumpRevision()
     }
 
@@ -177,7 +177,7 @@ object AiModelStore {
     }
 
     private fun bumpRevision() {
-        _revision.value = _revision.value + 1
+        _revision.update { it + 1 }
     }
 
     // ─────────────────────────── 校验 ───────────────────────────
@@ -235,58 +235,58 @@ object AiModelStore {
             }
 
             val tmpFile = File(root() ?: error("模型目录尚未初始化"), "import-${UUID.randomUUID()}.tmp")
-            val digest = MessageDigest.getInstance("SHA-256")
-            var total = 0L
-            resolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tmpFile).use { out ->
-                    val buf = ByteArray(256 * 1024)
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > MAX_IMPORT_BYTES) error("模型文件超过 4GB 上限")
-                        digest.update(buf, 0, n)
-                        out.write(buf, 0, n)
+            try {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var total = 0L
+                resolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tmpFile).use { out ->
+                        val buf = ByteArray(256 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > MAX_IMPORT_BYTES) error("模型文件超过 4GB 上限")
+                            digest.update(buf, 0, n)
+                            out.write(buf, 0, n)
+                        }
                     }
+                } ?: error("无法读取所选文件")
+                if (total < 1024 * 1024) {
+                    tmpFile.delete()
+                    error("模型文件过小，无法使用")
                 }
-            } ?: error("无法读取所选文件")
-            if (total < 1024 * 1024) {
+                val sha = hex(digest.digest())
+                val id = "$IMPORTED_PREFIX${sha.take(8)}"
+                val dir = modelDir(id) ?: error("模型目录尚未初始化")
+                dir.mkdirs()
+                val target = File(dir, "model.gguf")
+                check(tmpFile.renameTo(target)) { "无法安装导入的模型" }
+                val spec = AiModelSpec(
+                    id = id,
+                    kind = AiModelKind.TRANSLATION,
+                    name = "本地导入 · ${target.length() / 1024 / 1024}MB",
+                    summary = "从设备导入的 GGUF 模型（来源与许可由用户自行确认，不能自动更新）",
+                    version = 1,
+                    files = listOf(
+                        AiModelFile(
+                            name = "model.gguf",
+                            sizeBytes = target.length(),
+                            sha256 = sha,
+                            urls = emptyList()
+                        )
+                    ),
+                    minRamGb = 4,
+                    recommendedRamGb = 8,
+                    licenseName = "用户本地导入（来源与许可由用户确认）",
+                    licenseUrl = "",
+                    promptVersion = 1,
+                    imported = true
+                )
+                markInstalled(spec, imported = true)
+                spec
+            } finally {
                 tmpFile.delete()
-                error("模型文件过小，无法使用")
             }
-            val sha = hex(digest.digest())
-            val id = "$IMPORTED_PREFIX${sha.take(8)}"
-            val dir = modelDir(id) ?: error("模型目录尚未初始化")
-            dir.mkdirs()
-            val target = File(dir, "model.gguf")
-            if (target.exists()) target.delete()
-            if (!tmpFile.renameTo(target)) {
-                tmpFile.copyTo(target, overwrite = true)
-                tmpFile.delete()
-            }
-            val spec = AiModelSpec(
-                id = id,
-                kind = AiModelKind.TRANSLATION,
-                name = "本地导入 · ${target.length() / 1024 / 1024}MB",
-                summary = "从设备导入的 GGUF 模型（来源与许可由用户自行确认，不能自动更新）",
-                version = 1,
-                files = listOf(
-                    AiModelFile(
-                        name = "model.gguf",
-                        sizeBytes = target.length(),
-                        sha256 = sha,
-                        urls = emptyList()
-                    )
-                ),
-                minRamGb = 4,
-                recommendedRamGb = 8,
-                licenseName = "用户本地导入（来源与许可由用户确认）",
-                licenseUrl = "",
-                promptVersion = 1,
-                imported = true
-            )
-            markInstalled(spec, imported = true)
-            spec
         }
     }
 

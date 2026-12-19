@@ -7,7 +7,7 @@ ONNX Runtime: 1.17.1, onnxruntime-android-arm64-v8a-static_lib-1.17.1.zip
 Build instructions: README.md, steps 2–4.
 
 File (out/arm64-v8a/)    Size (bytes)    SHA-256
-libai_engine.so          20028032        2c76d51346038d0b027faf82d3ca517fce03d2d7284f7679ee36f6a6e10f6eef
+libai_engine.so          20032248        ab07656ddd12ae91ca91e7cd47f950845cf5480d644e08f1e00e7dde79cd1351
 libc++_shared.so          1794776        d523468d62d9b603cb3354294d70d4b2feabf2c3f1e43b0c96c9aabf32813708
 
 ELF verification (NDK llvm-readelf, after stripping libai_engine.so):
@@ -21,4 +21,18 @@ Exported JNI bridge methods:
   Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeTranscribe
   Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeCancelTranscribe
 
-App integration and Android device inference have not been tested in this build repository.
+Includes the Qwen3.5 non-thinking assistant-prefix fix and streaming PCM ASR.
+Integration: ArcaneIntellectApp ae431dc7cb3fa58ca5d6270be97f32dc839c1160,
+with module/kotlin, module/aidl, module/test and out overlaid. JDK 21,
+Gradle 9.4.1: :app:testDebugUnitTest (1038 passed), :app:assembleDebug passed.
+Both packaged arm64 libraries matched the SHA-256 values above.
+
+macOS arm64 JNI smoke tests (host builds, not Android hardware):
+- Catalog Qwen3.5-0.8B Q4_0, reused handle: short titles and numbered lines,
+  short/lyrics prompts, temperature 0.25. Output was Chinese without thinking
+  tags in the sampled runs. Small-model wording varied across runs.
+- sherpa-onnx v1.12.14, SenseVoice int8, catalog Japanese test_wavs/ja.wav,
+  repeated and trimmed to 300 seconds. With Silero VAD: 42 timestamped rows;
+  without VAD: 12 rows. Both reached 300000 ms. Cancellation returned ERROR:已取消.
+Device-specific playback integration, inference latency and thermal behavior
+remain unmeasured.

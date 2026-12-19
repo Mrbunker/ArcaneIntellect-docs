@@ -17,7 +17,7 @@ data class AiPromptItem(val id: Int, val text: String)
 object AiPrompt {
 
     /** 提示词版本：改动后已缓存的译文自动失效重翻（写入缓存记录） */
-    const val PROMPT_VERSION = 1
+    const val PROMPT_VERSION = 2
 
     /** 每批最大条数 */
     const val MAX_BATCH_ITEMS = 10
@@ -28,21 +28,9 @@ object AiPrompt {
     /** 短文本批处理等待窗口（毫秒）：让同一屏的标题/文件名攒成一批 */
     const val BATCH_WINDOW_MS = 180L
 
-    const val SHORT_SYSTEM = """你是日译中翻译器，把日本音声作品的标题、文件名翻译成自然、口语化的简体中文。
-规则：
-1. 只输出译文，不要解释，不要增删内容。
-2. 输入若干行「编号|原文」，输出必须保持相同编号与行数，格式「编号|译文」。
-3. 文件名中的序号、下划线、括号【】、♪ 等符号与拟声词保留原有结构。
-4. 若某行不是日文或无需翻译，原样输出。
-5. 不要输出思考过程，直接输出结果。"""
+    const val SHORT_SYSTEM = "你是日语到简体中文的翻译。逐行翻译竖线后的日文，保留编号和竖线，只输出中文译文。示例：输入 1|耳元でささやく，输出 1|在耳边轻声说话。"
 
-    const val LYRICS_SYSTEM = """你是日译中字幕翻译，把日本音声作品的字幕/台词逐行翻译成自然、口语化的简体中文。
-规则：
-1. 只输出译文，不要解释，不要增删内容。
-2. 输入若干行「编号|原文」，输出必须保持相同编号与行数，格式「编号|译文」。
-3. 保留语气词与拟声词传达的语气，例如喘息、心跳、耳语等用中文拟声表达。
-4. 若某行不是日文或无需翻译，原样输出。
-5. 不要输出思考过程，直接输出结果。"""
+    const val LYRICS_SYSTEM = "你是日语到简体中文的字幕翻译。逐行翻译竖线后的台词，保留编号和竖线，只输出中文译文。示例：输入 1|目を閉じて，输出 1|闭上眼睛。"
 
     fun systemPrompt(mode: AiPromptMode): String = when (mode) {
         AiPromptMode.SHORT -> SHORT_SYSTEM
@@ -97,7 +85,7 @@ object AiPrompt {
             if (id !in expected) continue
             if (id in result) continue // 同一编号重复出现：保留第一次
             val original = originals[id].orEmpty()
-            val cleaned = AiLang.cleanTranslation(value, original)
+            val cleaned = cleanOutput(value, original)
             if (cleaned.isEmpty()) return null // 空译文视同失败
             result[id] = cleaned
         }
@@ -117,8 +105,8 @@ object AiPrompt {
         // 带编号的行优先
         for (line in lines) {
             val parsed = parseNumberedLine(line) ?: continue
-            val cleaned = AiLang.cleanTranslation(parsed.second, original)
-            if (cleaned.isNotEmpty()) return cleaned
+            val cleaned = cleanOutput(parsed.second, original)
+            return cleaned.ifEmpty { null }
         }
         // 没有编号：取第一行，去掉常见前缀
         var first = lines.first()
@@ -128,8 +116,13 @@ object AiPrompt {
                 break
             }
         }
-        val cleaned = AiLang.cleanTranslation(first, original)
+        val cleaned = cleanOutput(first, original)
         return cleaned.ifEmpty { null }
+    }
+
+    private fun cleanOutput(value: String, original: String): String {
+        val cleaned = AiLang.cleanTranslation(value, original)
+        return if (cleaned == original.trim() && AiLang.needsTranslation(original)) "" else cleaned
     }
 
     /** 匹配 `^\s*(\d+)\s*[|｜:：.、]\s*(.+)$`（手写扫描，避免正则方言差异） */

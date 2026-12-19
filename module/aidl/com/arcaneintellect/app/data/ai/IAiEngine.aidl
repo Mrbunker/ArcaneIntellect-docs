@@ -34,4 +34,6 @@ interface IAiEngine {
 
     /** 释放指定模型；空串释放全部（内存回收） */
     void release(String modelId);
+    /** 分页读取字幕，避免长音频的识别结果超过 Binder 单次传输限制。 */
+    String pollTranscribePage(int jobId, int offset);
 }

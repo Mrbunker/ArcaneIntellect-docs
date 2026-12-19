@@ -4,20 +4,15 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import com.arcaneintellect.app.data.ai.AiLang
 import com.arcaneintellect.app.data.ai.IAiEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import java.util.concurrent.CopyOnWriteArrayList
-import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.coroutines.resume
 
 /** 一次 ASR 识别任务的结果（由 `pollTranscribe` 的 JSON 解析而来） */
 data class TranscribeOutcome(
@@ -36,38 +31,40 @@ data class TranscribeOutcome(
  */
 object AiEngineClient {
 
-    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
-
     @Volatile
     private var appContext: Context? = null
 
     @Volatile
     private var service: IAiEngine? = null
 
-    private val waiters = CopyOnWriteArrayList<(IAiEngine?) -> Unit>()
+    // Android dispatches connection callbacks on the main thread. All callers share one binding.
+    private var binding: Binding? = null
 
-    private val connection = object : ServiceConnection {
+    private class Binding(val context: Context) : ServiceConnection {
+        var ready = CompletableDeferred<IAiEngine?>()
+
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            if (binding !== this) return
             val engine = IAiEngine.Stub.asInterface(binder)
             service = engine
-            val pending = waiters.toList()
-            waiters.clear()
-            pending.forEach { it(engine) }
+            ready.complete(engine)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            if (binding !== this) return
             service = null
+            if (ready.isCompleted) ready = CompletableDeferred()
         }
 
-        override fun onBindingDied(name: ComponentName?) {
-            service = null
-        }
+        override fun onBindingDied(name: ComponentName?) = close()
+        override fun onNullBinding(name: ComponentName?) = close()
 
-        override fun onNullBinding(name: ComponentName?) {
+        fun close() {
+            if (binding !== this) return
+            binding = null
             service = null
-            val pending = waiters.toList()
-            waiters.clear()
-            pending.forEach { it(null) }
+            ready.complete(null)
+            runCatching { context.unbindService(this) }
         }
     }
 
@@ -80,46 +77,21 @@ object AiEngineClient {
     val isBound: Boolean get() = service != null
 
     /** 绑定并等待服务就绪；超时或绑定失败返回 null */
-    private suspend fun awaitService(timeoutMs: Long = 6_000): IAiEngine? {
-        service?.let { return it }
-        val ctx = appContext ?: return null
-        return suspendCancellableCoroutine { cont ->
-            val resumed = AtomicBoolean(false)
-            lateinit var waiter: (IAiEngine?) -> Unit
-            lateinit var timeout: Runnable
-
-            fun done(engine: IAiEngine?) {
-                if (!resumed.compareAndSet(false, true)) return
-                waiters.remove(waiter)
-                mainHandler.removeCallbacks(timeout)
-                runCatching { cont.resume(engine) }
-            }
-
-            waiter = { engine -> done(engine) }
-            timeout = Runnable {
-                val current = service
-                done(if (current != null) current else null)
-            }
-            waiters += waiter
-            cont.invokeOnCancellation {
-                waiters.remove(waiter)
-                mainHandler.removeCallbacks(timeout)
-            }
-            mainHandler.post {
-                val existing = service
-                if (existing != null) {
-                    done(existing)
-                    return@post
-                }
+    private suspend fun awaitService(timeoutMs: Long = 6_000): IAiEngine? =
+        withContext(Dispatchers.Main.immediate) {
+            service?.let { return@withContext it }
+            val ctx = appContext ?: return@withContext null
+            val current = binding ?: Binding(ctx).also { new ->
+                binding = new
                 val intent = Intent(ctx, AiEngineService::class.java)
-                val ok = runCatching {
-                    ctx.bindService(intent, connection, Context.BIND_AUTO_CREATE)
-                }.getOrDefault(false)
-                if (!ok) done(null)
+                if (!runCatching { ctx.bindService(intent, new, Context.BIND_AUTO_CREATE) }.getOrDefault(false)) {
+                    new.close()
+                }
             }
-            mainHandler.postDelayed(timeout, timeoutMs)
+            withTimeoutOrNull(timeoutMs) { current.ready.await() }.also {
+                if (it == null && service == null) current.close()
+            }
         }
-    }
 
     /** 原生引擎是否可用（`libai_engine.so` 已加载且服务可达） */
     suspend fun isAvailable(): Boolean = withContext(Dispatchers.IO) {
@@ -162,9 +134,11 @@ object AiEngineClient {
         try {
             val result = withTimeoutOrNull(30L * 60L * 1000L) {
                 var outcome: TranscribeOutcome? = null
+                val segments = ArrayList<Triple<Long, Long, String>>()
+                var offset = 0
                 while (outcome == null) {
-                    delay(300)
-                    val raw = runCatching { engine.pollTranscribe(jobId) }.getOrNull()
+                    if (offset == 0) delay(300)
+                    val raw = runCatching { engine.pollTranscribePage(jobId, offset) }.getOrNull()
                     if (raw == null) {
                         outcome = TranscribeOutcome(false, "推理进程已断开")
                         break
@@ -175,7 +149,6 @@ object AiEngineClient {
                     when (state) {
                         "done" -> {
                             val arr = obj.optJSONArray("segments")
-                            val segments = ArrayList<Triple<Long, Long, String>>()
                             if (arr != null) {
                                 for (i in 0 until arr.length()) {
                                     val seg = arr.optJSONArray(i) ?: continue
@@ -185,7 +158,9 @@ object AiEngineClient {
                                     if (text.isNotBlank()) segments += Triple(start, end, text)
                                 }
                             }
-                            outcome = TranscribeOutcome(true, segments = segments)
+                            val next = obj.optInt("next", -1)
+                            if (next > offset) offset = next
+                            else outcome = TranscribeOutcome(true, segments = segments)
                         }
                         "error" -> outcome = TranscribeOutcome(
                             false,

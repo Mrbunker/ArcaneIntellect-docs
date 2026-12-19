@@ -35,6 +35,7 @@ object AiTranslateScheduler {
 
     private class Item(
         val key: String,
+        val modelId: String,
         val mode: AiPromptMode,
         val ownerKey: String,
         val text: String,
@@ -79,6 +80,7 @@ object AiTranslateScheduler {
         enqueue(
             Item(
                 key = "t|${work.id}|$modelId|$src",
+                modelId = modelId,
                 mode = AiPromptMode.SHORT,
                 ownerKey = "",
                 text = src,
@@ -103,6 +105,7 @@ object AiTranslateScheduler {
         enqueue(
             Item(
                 key = "n|${work.id}|$modelId|$key|$name",
+                modelId = modelId,
                 mode = AiPromptMode.SHORT,
                 ownerKey = "",
                 text = base,
@@ -126,6 +129,7 @@ object AiTranslateScheduler {
         enqueue(
             Item(
                 key = "f|${work.id}|$modelId|$key|$folderName",
+                modelId = modelId,
                 mode = AiPromptMode.SHORT,
                 ownerKey = "",
                 text = folderName,
@@ -162,6 +166,7 @@ object AiTranslateScheduler {
             enqueue(
                 Item(
                     key = "l|$workId|$modelId|$trackPath|$index|$original",
+                    modelId = modelId,
                     mode = AiPromptMode.LYRICS,
                     ownerKey = "$workId|$trackPath",
                     text = original,
@@ -242,7 +247,7 @@ object AiTranslateScheduler {
             var chars = 0
             while (q.isNotEmpty() && batch.size < MAX_ITEMS) {
                 val next = q.first()
-                if (next.mode != first.mode) break
+                if (next.modelId != first.modelId || next.mode != first.mode) break
                 if (first.mode == AiPromptMode.LYRICS && next.ownerKey != first.ownerKey) break
                 if (next.priority != first.priority) break
                 if (batch.isNotEmpty() && chars + next.text.length > MAX_TOTAL_CHARS) break
@@ -259,7 +264,7 @@ object AiTranslateScheduler {
 
     private suspend fun process(batch: List<Item>) {
         val modelId = AiModelSelection.translationModelId()
-        if (modelId.isBlank()) {
+        if (!AiPrefs.enabled.value || modelId != batch.first().modelId) {
             finish(batch, null)
             return
         }

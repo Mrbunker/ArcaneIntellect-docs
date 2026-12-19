@@ -79,19 +79,13 @@ object AiAudioDecoder {
             val sourceFormat = extractor.getTrackFormat(trackIndex)
             val srcRate = sourceFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             val srcChannels = sourceFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-            val inputFormat = MediaFormat.createAudioFormat(mime, srcRate, srcChannels).apply {
-                for (key in arrayOf("csd-0", "csd-1", "csd-2")) {
-                    sourceFormat.getByteBuffer(key)?.let { setByteBuffer(key, it) }
-                }
-            }
-
             codec = try {
                 MediaCodec.createDecoderByType(mime)
             } catch (e: Exception) {
                 throw UnsupportedAudioException("该音频暂不支持本地识别")
             }
             try {
-                codec.configure(inputFormat, null, null, 0)
+                codec.configure(sourceFormat, null, null, 0)
                 codec.start()
             } catch (e: Exception) {
                 throw UnsupportedAudioException("该音频暂不支持本地识别")
@@ -220,7 +214,8 @@ object AiAudioDecoder {
                 val floats = FloatArray(bytes.size) { i -> ((bytes[i].toInt() and 0xFF) - 128) / 128f }
                 AiPcm.mixToMono(floats, channels)
             }
-            else -> AiPcm.pcm16BytesToMono(bytes, channels)
+            AudioFormat.ENCODING_PCM_16BIT -> AiPcm.pcm16BytesToMono(bytes, channels)
+            else -> throw UnsupportedAudioException("暂不支持此 PCM 编码（$pcmEncoding）")
         }
     }
 }

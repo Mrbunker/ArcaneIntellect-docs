@@ -36,7 +36,11 @@ class AiEngineService : Service() {
     @Volatile
     private var llamaHandle: Long = 0L
 
+    private var llamaContextSize = 0
+
     private data class Job(
+        var inNative: Boolean = false,
+        var finishedAt: Long = 0,
         var state: String = "running",
         var progress: Int = 0,
         var message: String = "",
@@ -45,8 +49,6 @@ class AiEngineService : Service() {
 
     private val jobs = ConcurrentHashMap<Int, Job>()
     private val nextJobId = AtomicInteger(1)
-    @Volatile
-    private var latestJobId: Int = -1
 
     private val binder = object : IAiEngine.Stub() {
         override fun isAvailable(): Boolean = LlamaBridge.available
@@ -69,17 +71,40 @@ class AiEngineService : Service() {
 
         override fun startTranscribe(modelId: String, pcmPath: String): Int {
             if (!LlamaBridge.available || modelId.isBlank() || pcmPath.isBlank()) return -1
+            val cutoff = android.os.SystemClock.elapsedRealtime() - 30 * 60_000L
+            jobs.forEach { (id, old) ->
+                synchronized(old) {
+                    if (old.finishedAt in 1..cutoff) jobs.remove(id, old)
+                }
+            }
             val jobId = nextJobId.getAndIncrement()
             val job = Job()
             jobs[jobId] = job
-            latestJobId = jobId
             executor.submit {
-                transcribeInternal(jobId, job, modelId, pcmPath)
+                try {
+                    if (synchronized(job) { job.state == "running" }) transcribeInternal(job, modelId, pcmPath)
+                } catch (e: Exception) {
+                    synchronized(job) {
+                        if (job.state == "running") {
+                            job.state = "error"
+                            job.message = e.message ?: "识别失败"
+                        }
+                    }
+                } finally {
+                    synchronized(job) {
+                        job.inNative = false
+                        job.finishedAt = android.os.SystemClock.elapsedRealtime()
+                    }
+                }
             }
             return jobId
         }
 
-        override fun pollTranscribe(jobId: Int): String {
+        override fun pollTranscribe(jobId: Int): String = poll(jobId, null)
+
+        override fun pollTranscribePage(jobId: Int, offset: Int): String = poll(jobId, offset)
+
+        private fun poll(jobId: Int, offset: Int?): String {
             val job = jobs[jobId] ?: return JSONObject().apply {
                 put("state", "error")
                 put("progress", 0)
@@ -91,7 +116,21 @@ class AiEngineService : Service() {
                     put("state", job.state)
                     put("progress", job.progress)
                     put("message", job.message)
-                    put("segments", job.segmentsJson)
+                    val all = job.segmentsJson
+                    if (offset == null) {
+                        put("segments", all)
+                    } else {
+                        var index = offset.coerceIn(0, all.length())
+                        val page = JSONArray()
+                        var chars = 0
+                        while (index < all.length() && chars < 16_384) {
+                            val row = all.getJSONArray(index++)
+                            page.put(row)
+                            chars += row.getString(2).length + 32
+                        }
+                        put("segments", page)
+                        if (index < all.length()) put("next", index)
+                    }
                 }.toString()
             }
         }
@@ -102,9 +141,11 @@ class AiEngineService : Service() {
                 if (job.state == "running") {
                     job.state = "cancelled"
                     job.message = "已取消"
+                    if (job.inNative) runCatching { SherpaBridge.nativeCancelTranscribe() }
+                } else {
+                    jobs.remove(jobId, job)
                 }
             }
-            if (jobId == latestJobId) runCatching { SherpaBridge.nativeCancelTranscribe() }
         }
 
         override fun release(modelId: String) {
@@ -116,11 +157,17 @@ class AiEngineService : Service() {
         }
     }
 
+    override fun onCreate() {
+        super.onCreate()
+        AiModelStore.init(applicationContext)
+    }
+
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
-        runCatching { executor.submit { releaseLlama() }.get() }
-        executor.shutdownNow()
+        jobs.keys.forEach { binder.cancelTranscribe(it) }
+        executor.execute { releaseLlama() }
+        executor.shutdown()
         super.onDestroy()
     }
 
@@ -139,24 +186,22 @@ class AiEngineService : Service() {
         val modelFile = AiModelStore.ggufFile(modelId) ?: return ""
         if (!modelFile.isFile) return ""
 
-        if (llamaModelId != modelId || llamaHandle == 0L) {
+        val ctx = nCtx.coerceIn(1024, 4096)
+        if (llamaModelId != modelId || llamaHandle == 0L || llamaContextSize != ctx) {
             releaseLlama()
-            val ctx = nCtx.coerceIn(1024, 4096)
             val threads = AiSystemGate.inferenceThreads(applicationContext)
             val handle = LlamaBridge.nativeLoad(modelFile.absolutePath, ctx, threads)
             if (handle == 0L) return ""
             llamaHandle = handle
             llamaModelId = modelId
+            llamaContextSize = ctx
         }
-        // Qwen3.5 的 chat template 在 enable_thinking 未指定时会自动插入
-        // 「<think>\n\n</think>\n\n」空思考块（已关闭思考）；不要再往 user 消息里
-        // 拼 /no_think —— 它会被模型当成待翻译文本的一部分，造成输出混杂。
-        val userForModel = user
+        // JNI handles the assistant prefix. Keep the source text untouched.
         return runCatching {
             LlamaBridge.nativeGenerate(
                 handle = llamaHandle,
                 system = system,
-                user = userForModel,
+                user = user,
                 maxTokens = maxTokens.coerceIn(16, 2048),
                 temperature = temperature.coerceIn(0f, 1.5f),
                 topP = 0.8f,
@@ -176,7 +221,7 @@ class AiEngineService : Service() {
 
     // ─────────────────────────── 语音识别 ───────────────────────────
 
-    private fun transcribeInternal(jobId: Int, job: Job, modelId: String, pcmPath: String) {
+    private fun transcribeInternal(job: Job, modelId: String, pcmPath: String) {
         fun finishError(message: String) {
             synchronized(job) {
                 if (job.state == "cancelled") return
@@ -205,10 +250,19 @@ class AiEngineService : Service() {
         // Silero VAD：随 APK 放在 assets/vad/silero_vad.onnx，首次使用时解到 filesDir/ai/vad/
         val vadPath = runCatching {
             val out = File(applicationContext.filesDir, "ai/vad/silero_vad.onnx")
-            if (!out.isFile) {
+            // A previously interrupted copy may have left a truncated VAD model.
+            val expectedSize = 643_854L
+            val expectedSha = "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+            if (!AiModelStore.verifyFile(out, expectedSize, expectedSha)) {
                 out.parentFile?.mkdirs()
-                applicationContext.assets.open("vad/silero_vad.onnx").use { input ->
-                    out.outputStream().use { o -> input.copyTo(o) }
+                val tmp = File(out.parentFile, "silero_vad.onnx.part")
+                try {
+                    assets.open("vad/silero_vad.onnx").use { input ->
+                        tmp.outputStream().use { input.copyTo(it) }
+                    }
+                    check(AiModelStore.verifyFile(tmp, expectedSize, expectedSha) && tmp.renameTo(out))
+                } finally {
+                    tmp.delete()
                 }
             }
             out.absolutePath
@@ -217,6 +271,10 @@ class AiEngineService : Service() {
         val type = when (spec.asrType) {
             AsrModelType.SENSE_VOICE -> 0
             AsrModelType.DOLPHIN -> 1
+        }
+        synchronized(job) {
+            if (job.state != "running") return
+            job.inNative = true
         }
         val result = runCatching {
             SherpaBridge.nativeTranscribe(
@@ -229,6 +287,8 @@ class AiEngineService : Service() {
                         synchronized(job) {
                             if (job.state == "running") {
                                 job.progress = percent.coerceIn(0, 99)
+                            } else if (job.state == "cancelled") {
+                                SherpaBridge.nativeCancelTranscribe()
                             }
                         }
                     }

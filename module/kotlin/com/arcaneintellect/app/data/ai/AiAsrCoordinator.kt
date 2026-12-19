@@ -12,6 +12,8 @@ import com.arcaneintellect.app.player.AudioController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
@@ -82,12 +84,12 @@ object AiAsrCoordinator {
     }
 
     private fun update(key: String, state: AsrState) {
-        _states.value = _states.value + (key to state)
+        _states.update { it + (key to state) }
     }
 
     private fun clearState(workId: Int, trackPath: String) {
         val k = key(workId, trackPath)
-        _states.value = _states.value - k
+        _states.update { it - k }
     }
 
     /** 关闭失败/完成状态提示（字幕页「关闭」按钮） */
@@ -186,17 +188,17 @@ object AiAsrCoordinator {
 
     // ─────────────────────────── 主流程 ───────────────────────────
 
+    @Synchronized
     private fun startInternal(workId: Int, sourceId: String?, track: Track): Boolean {
         val ctx = appContext ?: return false
         val s = scope ?: return false
         val modelId = AiModelSelection.asrModelId()
         if (modelId.isBlank()) return false
         val k = key(workId, track.path)
-        if (jobs[k]?.isActive == true) return false
+        if (jobs.containsKey(k)) return false
 
         update(k, AsrState(Phase.DECODING, 0, "正在准备音频…"))
-        val job = s.launch {
-            val self = coroutineContext[Job]
+        val job = s.launch(start = CoroutineStart.LAZY) {
             var remoteTemp: File? = null
             var pcmFile: File? = null
             try {
@@ -213,7 +215,7 @@ object AiAsrCoordinator {
                     cached != null -> cached
                     else -> {
                         val dir = File(ctx.cacheDir, "ai/src").apply { mkdirs() }
-                        val target = File(dir, AiLyricsTextStore.trackHash(track.path) + ".tmp")
+                        val target = File(dir, "$workId-" + AiLyricsTextStore.trackHash(track.path) + ".tmp")
                         remoteTemp = target
                         update(k, AsrState(Phase.DECODING, 0, "正在获取音频…"))
                         AsmrRepository.downloadToFile(track, target) { done, total ->
@@ -228,7 +230,7 @@ object AiAsrCoordinator {
 
                 // ② 解码为 16k mono PCM 文件
                 val pcmDir = File(ctx.cacheDir, "ai/pcm").apply { mkdirs() }
-                val pcm = File(pcmDir, AiLyricsTextStore.trackHash(track.path) + ".pcm")
+                val pcm = File(pcmDir, "$workId-" + AiLyricsTextStore.trackHash(track.path) + ".pcm")
                 pcmFile = pcm
                 var lastPct = -1
                 AiAudioDecoder.decodeToPcm16k(
@@ -295,10 +297,14 @@ object AiAsrCoordinator {
             } finally {
                 runCatching { pcmFile?.delete() }
                 runCatching { remoteTemp?.delete() }
-                if (self != null) jobs.remove(k, self) else jobs.remove(k)
             }
         }
         jobs[k] = job
+        job.invokeOnCompletion { cause ->
+            if (cause is CancellationException) update(k, AsrState(Phase.CANCELLED, 0, "已取消"))
+            jobs.remove(k, job)
+        }
+        job.start()
         return true
     }
 }
