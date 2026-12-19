@@ -22,26 +22,24 @@ Exported JNI bridge methods:
   Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeCancelTranscribe
 
 Includes the Qwen3.5 non-thinking assistant-prefix fix and streaming PCM ASR.
-Integration: ArcaneIntellectApp 5a5d452 (was ae431dc), with module/kotlin,
-module/aidl, module/test and out overlaid. JDK 21, Gradle 9.4.1:
-:app:testDebugUnitTest (1065 passed), :app:assembleDebug passed.
-Both packaged arm64 libraries matched the SHA-256 values above.
+Integration: ArcaneIntellectApp 5a5d452 with the reviewed model store and
+regression tests overlaid. JDK 21, Gradle 9.4.1, :app:testDebugUnitTest
+(1066 passed), :app:assembleDebug passed.
 
-=== CHECK REQUEST for the other build machine (875a1b8) ===
-The Kotlin-only Hy-MT3 support (AiModelCatalog / AiPrompt / AiTitleTranslation /
-AiTranslateScheduler / AiEngineService top_p) has been synced into module/ and
-integrated into the main app. Its evaluation, however, ran on a macOS arm64 host
-dylib built from the local llama.cpp checkout, NOT on the bundled Android .so.
-
-Action needed: verify that the shipped libai_engine.so (built from llama.cpp
-3ba1ce0 / b12343) can load and run the new GGUF:
-  tencent/Hy-MT3-1.8B-GGUF @ 02969629feae5b30a9c084179517a5de188f8862
-  Hy-MT3-1.8B-Q4_K_M.gguf, SHA-256 bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942
-Specifically confirm llama.cpp 3ba1ce0 recognizes the Hy-MT3 architecture and
-that nativeLoad/nativeGenerate work on Android arm64. If the model architecture
-is not supported, rebuild libai_engine.so from a llama.cpp revision that does,
-update BUILD-INFO.txt and out/arm64-v8a/, and report the new SHA-256.
-The 12-case regression corpus and replay tool are in evaluation/.
+Android arm64 JNI verification (2026-12-19):
+- Android 11/API 30 AOSP arm64-v8a emulator. Built the integration APK with
+  an instrumentation entry point for the check. The packaged libai_engine.so
+  and libc++_shared.so match the SHA-256 values above.
+- Loaded the official Hy-MT3-1.8B-Q4_K_M.gguf from tencent/Hy-MT3-1.8B-GGUF
+  revision 02969629feae5b30a9c084179517a5de188f8862. GGUF architecture: hunyuan-dense.
+  Weight SHA-256 on Android:
+  bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942.
+- Through the app's LlamaBridge, nativeLoad returned a nonzero handle (2048
+  context, 4 CPU threads). Reused it for the 12 evaluation/ja-zh.tsv inputs
+  with the production Hy-MT3 prompt and sampler. All 12 nativeGenerate calls
+  produced text accepted by AiPrompt.parseHyMt. nativeFree completed.
+- This verifies binary/model compatibility. Physical device performance,
+  thermals and translation accuracy require separate evaluation.
 
 macOS arm64 JNI smoke tests (host builds, not Android hardware):
 - Catalog Qwen3.5-0.8B Q4_0, reused handle: short titles and numbered lines,

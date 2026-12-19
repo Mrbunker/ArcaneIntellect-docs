@@ -108,6 +108,45 @@ class AiModelStoreTest {
     // ─────────────────────────── 安装判定 ───────────────────────────
 
     @Test
+    fun `扫描期间完成安装时下次查询会重建快照`() {
+        val model = spec(id = "imported-during-scan")
+        val root = object : File(tmp.root.path) {
+            var installOnList = true
+
+            override fun listFiles(): Array<File>? {
+                val beforeInstall = super.listFiles()
+                if (installOnList) {
+                    installOnList = false
+                    writeModelFiles(model.id, "model.gguf" to 8)
+                    AiModelStore.markInstalled(model, imported = true)
+                }
+                return beforeInstall
+            }
+        }
+        AiModelStore.initForTest(root)
+        AiModelStore.installedSpecsCached()
+        assertTrue(AiModelStore.isInstalledIdCached(model.id))
+    }
+
+    @Test
+    fun `缓存随安装删除刷新且拒绝不完整的本地模型`() {
+        val model = spec(id = "imported-example")
+        assertFalse(AiModelStore.isInstalledIdCached(model.id))
+        writeModelFiles(model.id, "model.gguf" to 8)
+        AiModelStore.markInstalled(model, imported = true)
+        assertEquals(model.id, AiModelStore.installedSpecsCached().single().id)
+        assertTrue(AiModelStore.isInstalledIdCached(model.id))
+        AiModelStore.delete(model.id)
+        assertTrue(AiModelStore.installedSpecsCached().isEmpty())
+
+        writeModelFiles(model.id, "model.gguf" to 2)
+        AiModelStore.markInstalled(model, imported = true)
+        assertFalse(AiModelStore.isInstalledId(model.id))
+        assertFalse(AiModelStore.isInstalledIdCached(model.id))
+        assertTrue(AiModelStore.installedSpecsCached().isEmpty())
+    }
+
+    @Test
     fun `文件未到位时视作未安装`() {
         val s = spec()
         assertFalse(AiModelStore.isInstalled(s))

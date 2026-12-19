@@ -38,6 +38,7 @@ object AiModelStore {
     /** 本地导入 GGUF 的体积上限（4GB） */
     private const val MAX_IMPORT_BYTES = 4L * 1024 * 1024 * 1024
 
+    @Volatile
     private var rootDir: File? = null
 
     private val _revision = MutableStateFlow(0L)
@@ -54,26 +55,31 @@ object AiModelStore {
      * 这里按 [revision] 做失效：安装/删除模型会 [bumpRevision]，快照随之重建；
      * 稳定状态下所有查询都命中纯内存表。
      */
-    private var installedSnapshotRevision = -1L
-    private var installedSnapshot: Map<String, Boolean> = emptyMap()
-    private var installedSpecsSnapshot: List<AiModelSpec> = emptyList()
+    private data class InstalledSnapshot(
+        val revision: Long,
+        val specs: List<AiModelSpec>,
+        val ids: Set<String>
+    )
 
+    @Volatile
+    private var installedSnapshot: InstalledSnapshot? = null
+
+    @Synchronized
     fun init(context: Context) {
         if (rootDir != null) return
         setRoot(File(context.applicationContext.filesDir, DIR))
     }
 
+    @Synchronized
     internal fun initForTest(dir: File?) {
         setRoot(dir)
         _revision.value = 0
-        installedSnapshotRevision = -1L
-        installedSnapshot = emptyMap()
-        installedSpecsSnapshot = emptyList()
     }
 
     private fun setRoot(dir: File?) {
         rootDir = dir
         runCatching { dir?.mkdirs() }
+        installedSnapshot = null
     }
 
     private fun root(): File? = rootDir
@@ -146,35 +152,27 @@ object AiModelStore {
      * 重建内存快照（仅当 [revision] 变化时）。安装 / 删除模型会 [bumpRevision]，
      * 因此这里的磁盘 IO 只在这些低频操作后的首次查询发生。
      */
-    private fun ensureInstalledSnapshot() {
-        if (installedSnapshotRevision == _revision.value) return
-        val all = installedSpecs()
-        installedSpecsSnapshot = all
-        installedSnapshot = all.associateBy({ it.id }) { true }
-        installedSnapshotRevision = _revision.value
-    }
-
-    /** 纯内存的安装状态查询（供组合期的高频调用使用） */
-    fun isInstalledCached(spec: AiModelSpec): Boolean {
-        ensureInstalledSnapshot()
-        return installedSnapshot[spec.id] == true
-    }
-
-    /** 纯内存的任意 id 安装状态查询（目录模型与本地导入都算） */
-    fun isInstalledIdCached(id: String): Boolean {
-        if (id.isBlank()) return false
-        ensureInstalledSnapshot()
-        return installedSnapshot[id] == true
-    }
-
-    /** 纯内存的已安装模型查询（供组合期的高频调用使用） */
-    fun installedSpecsCached(kind: AiModelKind? = null): List<AiModelSpec> {
-        ensureInstalledSnapshot()
-        return if (kind == null) {
-            installedSpecsSnapshot
-        } else {
-            installedSpecsSnapshot.filter { it.kind == kind }
+    private fun snapshot(): InstalledSnapshot {
+        installedSnapshot?.let { if (it.revision == _revision.value) return it }
+        return synchronized(this) {
+            // Capture the revision before scanning. A concurrent change invalidates this scan.
+            val revision = _revision.value
+            installedSnapshot?.takeIf { it.revision == revision } ?: run {
+                val specs = installedSpecs()
+                InstalledSnapshot(revision, specs, specs.map { it.id }.toSet()).also {
+                    installedSnapshot = it
+                }
+            }
         }
+    }
+
+    fun isInstalledCached(spec: AiModelSpec): Boolean = isInstalledIdCached(spec.id)
+
+    fun isInstalledIdCached(id: String): Boolean = id.isNotBlank() && id in snapshot().ids
+
+    fun installedSpecsCached(kind: AiModelKind? = null): List<AiModelSpec> {
+        val specs = snapshot().specs
+        return if (kind == null) specs else specs.filter { it.kind == kind }
     }
 
     /** 写入 installed.json 作为安装完成标志（先写 .tmp 再 rename） */
@@ -353,7 +351,7 @@ object AiModelStore {
             val json = readInstalled(d.name) ?: return@mapNotNull null
             if (!json.optBoolean("imported", false)) return@mapNotNull null
             val f = File(d, "model.gguf")
-            if (!f.isFile) return@mapNotNull null
+            if (!f.isFile || !filesPresent(d.name, json)) return@mapNotNull null
             val filesArr = json.optJSONArray("files")
             val sha = (0 until (filesArr?.length() ?: 0))
                 .mapNotNull { filesArr?.optJSONObject(it) }
