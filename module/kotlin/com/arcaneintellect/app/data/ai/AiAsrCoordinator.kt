@@ -66,6 +66,19 @@ object AiAsrCoordinator {
 
     private fun key(workId: Int, trackPath: String): String = "$workId|$trackPath"
 
+    /**
+     * 音轨可用的下载地址，优先级与 [AsmrRepository.downloadToFile] 保持一致：
+     * stream → download → 由 hash 推导。只用于「本地缓存是否已存在」的判断，
+     * 真正下载仍交给 downloadToFile。
+     */
+    internal fun firstAvailableUrl(track: Track): String {
+        val stream = track.mediaStreamUrl
+        if (!stream.isNullOrBlank()) return stream
+        val download = track.mediaDownloadUrl
+        if (!download.isNullOrBlank()) return download
+        return "" // hash 推导的 URL 需要 api 实例，这里不猜；交给 downloadToFile 兜底
+    }
+
     fun init(context: Context) {
         if (scope != null) return
         appContext = context.applicationContext
@@ -202,13 +215,20 @@ object AiAsrCoordinator {
             var remoteTemp: File? = null
             var pcmFile: File? = null
             try {
-                // ① 找音频来源：已下载文件 → 音频缓存 → 远程临时下载
+                // ① 找音频来源：已下载文件 → 音频缓存 → 远程临时下载。
+                // 注意：AudioCacheStore.completeFile() 只拼路径、不校验存在性（其它调用方
+                // 都自己补了 exists()），这里必须校验 isFile && length>0，否则会把一个
+                // 不存在的 .audio 当成有效缓存，导致「音频文件不存在或为空」且永远走不到
+                // 远程下载兜底（表现为大量曲目识别失败）。
                 val local = DownloadSources.localFileFor(workId, track.path)
                 val cached = if (local != null) null else {
-                    val url = track.mediaStreamUrl
-                    if (url.isNullOrBlank()) null else {
-                        runCatching { AudioController.cacheStore.completeFile(AudioCacheStore.idFor(url)) }.getOrNull()
-                    }
+                    // 缓存 id 必须与 AudioController 写入时一致：
+                    // idFor(url.orEmpty().ifBlank { track.path })。URL 为空时用 track.path 兜底，
+                    // 这样「无 URL 但播放过」的曲目也能复用缓存，而不是直接判定失败。
+                    val cacheKey = firstAvailableUrl(track).ifBlank { track.path }
+                    runCatching { AudioController.cacheStore.completeFile(AudioCacheStore.idFor(cacheKey)) }
+                        .getOrNull()
+                        ?.takeIf { it.isFile && it.length() > 0L }
                 }
                 val audioFile: File = when {
                     local != null -> local
@@ -217,12 +237,18 @@ object AiAsrCoordinator {
                         val dir = File(ctx.cacheDir, "ai/src").apply { mkdirs() }
                         val target = File(dir, "$workId-" + AiLyricsTextStore.trackHash(track.path) + ".tmp")
                         remoteTemp = target
+                        // 上次残留的空/半截文件不能复用，先删掉再下。
+                        if (target.exists()) runCatching { target.delete() }
                         update(k, AsrState(Phase.DECODING, 0, "正在获取音频…"))
                         AsmrRepository.downloadToFile(track, target) { done, total ->
                             if (total > 0L) {
                                 val pct = (done * 15L / total).toInt().coerceIn(0, 15)
                                 update(k, AsrState(Phase.DECODING, pct, "正在获取音频…"))
                             }
+                        }
+                        // 下载接口可能静默失败（返回 0 字节），这里兜底校验，给出明确错误。
+                        if (!target.isFile || target.length() <= 0L) {
+                            throw AiAudioDecoder.UnsupportedAudioException("音频下载失败或为空，请检查网络后重试")
                         }
                         target
                     }
