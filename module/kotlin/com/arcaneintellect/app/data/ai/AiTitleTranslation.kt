@@ -8,9 +8,10 @@ internal object AiTitleTranslation {
     private val invitation = Regex("(.+)と暮らそ(?:う)?")
 
     data class Parts(val body: String, val recording: String) {
-        fun localTranslation(): String? {
+        fun localTranslation(allowPhraseRules: Boolean = true): String? {
             if (body.isEmpty()) return recording.ifEmpty { null }
             if (!AiLang.needsTranslation(body)) return body + recording
+            if (!allowPhraseRules) return null
             val phrases = body.split('♪').map { phrase ->
                 translatePhrase(phrase.trim()) ?: return null
             }

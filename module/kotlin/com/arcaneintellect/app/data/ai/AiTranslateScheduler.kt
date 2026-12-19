@@ -79,7 +79,7 @@ object AiTranslateScheduler {
         if (modelId.isBlank()) return
         if (AiTextStore.titleOf(work, modelId) != null) return
         val title = AiTitleTranslation.split(src)
-        val translated = title.localTranslation()
+        val translated = title.localTranslation(allowPhraseRules = modelId != AiModelCatalog.HY_MT3_ID)
         enqueue(
             Item(
                 key = "t|${work.id}|$modelId|$src",
@@ -284,6 +284,17 @@ object AiTranslateScheduler {
     }
 
     private suspend fun translateWithModel(batch: List<Item>, modelId: String) {
+        if (modelId == AiModelCatalog.HY_MT3_ID) {
+            // The translation model expects a single user message for each source text.
+            for (item in batch) {
+                val prompt = AiPrompt.hyMtUserPrompt(item.text)
+                val output = withTimeoutOrNull(GENERATE_TIMEOUT_MS) {
+                    AiEngineClient.generate(modelId, "", prompt, 512, 2048, 0.7f)
+                }
+                deliver(item, output?.let { AiPrompt.parseHyMt(it, item.text) })
+            }
+            return
+        }
         val mode = batch.first().mode
         val items = batch.mapIndexed { i, item -> AiPromptItem(i + 1, item.text) }
         val ids = items.map { it.id }.toSet()

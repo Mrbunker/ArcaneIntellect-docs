@@ -10,6 +10,14 @@ import org.junit.Test
 class AiPromptTest {
 
     @Test
+    fun dedicatedModelPreservesTrackNumbersAndRejectsEchoes() {
+        val src = "01. 耳かきをしてあげるね"
+        assertTrue(AiPrompt.hyMtUserPrompt(src).endsWith("\n\n$src"))
+        assertEquals("01. 我来帮你掏耳朵", AiPrompt.parseHyMt("01. 我来帮你掏耳朵", src))
+        assertNull(AiPrompt.parseHyMt(src, src))
+    }
+
+    @Test
     fun `标点和宽度变化或残留原句的轻微改字应触发重试`() {
         val src = "第３話：雨の音を聞きながら眠る"
         for (copy in listOf("第3話 雨の音を聞きながら眠る！", "第3话：雨の音を听きながら眠る")) {

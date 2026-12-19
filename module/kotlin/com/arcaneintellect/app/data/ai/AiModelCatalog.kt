@@ -54,6 +54,10 @@ object AiModelCatalog {
     private const val HF_MIRROR = "https://hf-mirror.com"
     private const val MODELSCOPE = "https://www.modelscope.cn/models"
 
+    const val HY_MT3_ID = "hy-mt3-1.8b-q4"
+    private const val HY_MT3_REPO = "tencent/Hy-MT3-1.8B-GGUF"
+    private const val HY_MT3_REV = "02969629feae5b30a9c084179517a5de188f8862"
+
     private val APACHE = "Apache-2.0"
     private val APACHE_URL = "https://www.apache.org/licenses/LICENSE-2.0"
     private const val SENSEVOICE_LICENSE = "FunASR Model License（以模型仓库 LICENSE 为准）"
@@ -115,6 +119,22 @@ object AiModelCatalog {
             isDefault = true,
             licenseName = APACHE,
             licenseUrl = APACHE_URL,
+            promptVersion = 1
+        ),
+        AiModelSpec(
+            id = HY_MT3_ID,
+            kind = AiModelKind.TRANSLATION,
+            name = "Hy-MT3 1.8B · Q4_K_M",
+            summary = "专用离线翻译模型，适合日语标题、文件名和字幕",
+            version = 1,
+            files = listOf(ggufFile(
+                HY_MT3_REPO, HY_MT3_REV, "Hy-MT3-1.8B-Q4_K_M.gguf",
+                1_348_432_160L, "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942"
+            )),
+            minRamGb = 8,
+            recommendedRamGb = 12,
+            licenseName = APACHE,
+            licenseUrl = "$HF/$HY_MT3_REPO/blob/$HY_MT3_REV/LICENSE.txt",
             promptVersion = 1
         ),
         AiModelSpec(

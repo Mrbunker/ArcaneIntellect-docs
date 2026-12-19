@@ -25,6 +25,14 @@ class AiTitleTranslationTest {
     }
 
     @Test
+    fun dedicatedModelReceivesTheWholeTitleBody() {
+        val parts = AiTitleTranslation.split("メイドと暮らそ♪くるみちゃんと一緒【バイノーラル】")
+        assertNull(parts.localTranslation(allowPhraseRules = false))
+        assertEquals("メイドと暮らそ♪くるみちゃんと一緒", parts.body)
+        assertEquals("【双耳录音】", parts.recording)
+    }
+
+    @Test
     fun handlesAnotherRoleAndNameIndependently() {
         assertEquals("和ミオ酱在一起♪和管家一起生活吧",
             translate("ミオちゃんと一緒♪執事と暮らそう"))

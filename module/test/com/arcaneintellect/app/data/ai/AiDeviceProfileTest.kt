@@ -104,7 +104,7 @@ class AiDeviceProfileTest {
         assertEquals("qwen3.5-0.8b-q4", sorted16.first().id)
         val goodIds = sorted16.drop(1).map { it.id }
         assertEquals(
-            listOf("qwen3-0.6b-q4", "qwen3.5-0.8b-q8", "qwen3-1.7b-q4", "qwen3.5-2b-ud-q4", "qwen3.5-4b-q4"),
+            listOf("qwen3-0.6b-q4", "qwen3.5-0.8b-q8", "qwen3-1.7b-q4", "qwen3.5-2b-ud-q4", AiModelCatalog.HY_MT3_ID, "qwen3.5-4b-q4"),
             goodIds
         )
         assertEquals(AiModelCatalog.translationSpecs().size, sorted16.size)
@@ -114,7 +114,7 @@ class AiDeviceProfileTest {
         assertEquals("qwen3.5-0.8b-q4", sorted6[1].id)      // 其后才是 USABLE
         val blocked = sorted6.drop(2).map { it.id }
         assertEquals(
-            listOf("qwen3.5-0.8b-q8", "qwen3-1.7b-q4", "qwen3.5-2b-ud-q4", "qwen3.5-4b-q4"),
+            listOf("qwen3.5-0.8b-q8", "qwen3-1.7b-q4", "qwen3.5-2b-ud-q4", AiModelCatalog.HY_MT3_ID, "qwen3.5-4b-q4"),
             blocked
         )
     }

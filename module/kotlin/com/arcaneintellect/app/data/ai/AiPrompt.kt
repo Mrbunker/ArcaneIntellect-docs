@@ -36,6 +36,12 @@ object AiPrompt {
 
     const val SINGLE_SYSTEM = "日译中。只输出一句简体中文译文。"
 
+    fun hyMtUserPrompt(text: String): String =
+        "将以下文本翻译为简体中文，注意只需要输出翻译后的结果，不要额外解释：\n\n${text.trim()}"
+
+    fun parseHyMt(output: String, original: String): String? =
+        cleanOutput(AiLang.stripThinking(output), original).ifEmpty { null }
+
     fun singleUserPrompt(text: String): String = "日文：${text.trim()}\n中文："
 
     fun systemPrompt(mode: AiPromptMode): String = when (mode) {

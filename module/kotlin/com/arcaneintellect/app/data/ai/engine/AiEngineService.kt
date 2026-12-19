@@ -235,7 +235,7 @@ class AiEngineService : Service() {
                 user = user,
                 maxTokens = maxTokens.coerceIn(16, 2048),
                 temperature = temperature.coerceIn(0f, 1.5f),
-                topP = 0.8f,
+                topP = if (modelId == AiModelCatalog.HY_MT3_ID) 0.6f else 0.8f,
                 topK = 20,
                 repeatPenalty = 1.05f
             )
