@@ -43,8 +43,10 @@
 
 ### 1. 准备源码
 ```bash
-git clone --depth 1 --branch b12343 https://github.com/ggml-org/llama.cpp.git
+git clone https://github.com/ggml-org/llama.cpp.git && cd llama.cpp && git checkout 3ba1ce0 && cd ..
 git clone --depth 1 --branch v1.12.14 https://github.com/k2-fsa/sherpa-onnx.git
+# 若 shallow clone 拿不到指定 commit，用完整 clone 后 checkout：
+# git clone https://github.com/k2-fsa/sherpa-onnx.git && cd sherpa-onnx && git checkout 26aa2fa && cd ..
 ```
 下载 onnxruntime 静态包：`https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.17.1/onnxruntime-android-arm64-v8a-static_lib-1.17.1.zip`
 
@@ -112,4 +114,4 @@ cmake --build build/engine -j2
 
 - Silero VAD 模型 `silero_vad.onnx`（643,854 字节，SHA-256 `9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6`）已在 Windows 端下载并放入主工程 `app/src/main/assets/vad/`，**另一台机器无需处理 VAD**。
 - 模型权重（GGUF / ONNX）不随 APK 分发，由 App 内按需下载，无需在本任务处理。
-- 主工程当前分支 `main` 最新提交 `5b338a6`（feat: 本地 AI 翻译与语音识别模块），任务与本仓库独立。
+产物只需提交回本仓库即可；主工程集成由我（任务发起方）完成。
