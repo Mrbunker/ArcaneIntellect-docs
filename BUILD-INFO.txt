@@ -22,10 +22,26 @@ Exported JNI bridge methods:
   Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeCancelTranscribe
 
 Includes the Qwen3.5 non-thinking assistant-prefix fix and streaming PCM ASR.
-Integration: ArcaneIntellectApp ae431dc7cb3fa58ca5d6270be97f32dc839c1160,
-with module/kotlin, module/aidl, module/test and out overlaid. JDK 21,
-Gradle 9.4.1: :app:testDebugUnitTest (1038 passed), :app:assembleDebug passed.
+Integration: ArcaneIntellectApp 5a5d452 (was ae431dc), with module/kotlin,
+module/aidl, module/test and out overlaid. JDK 21, Gradle 9.4.1:
+:app:testDebugUnitTest (1065 passed), :app:assembleDebug passed.
 Both packaged arm64 libraries matched the SHA-256 values above.
+
+=== CHECK REQUEST for the other build machine (875a1b8) ===
+The Kotlin-only Hy-MT3 support (AiModelCatalog / AiPrompt / AiTitleTranslation /
+AiTranslateScheduler / AiEngineService top_p) has been synced into module/ and
+integrated into the main app. Its evaluation, however, ran on a macOS arm64 host
+dylib built from the local llama.cpp checkout, NOT on the bundled Android .so.
+
+Action needed: verify that the shipped libai_engine.so (built from llama.cpp
+3ba1ce0 / b12343) can load and run the new GGUF:
+  tencent/Hy-MT3-1.8B-GGUF @ 02969629feae5b30a9c084179517a5de188f8862
+  Hy-MT3-1.8B-Q4_K_M.gguf, SHA-256 bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942
+Specifically confirm llama.cpp 3ba1ce0 recognizes the Hy-MT3 architecture and
+that nativeLoad/nativeGenerate work on Android arm64. If the model architecture
+is not supported, rebuild libai_engine.so from a llama.cpp revision that does,
+update BUILD-INFO.txt and out/arm64-v8a/, and report the new SHA-256.
+The 12-case regression corpus and replay tool are in evaluation/.
 
 macOS arm64 JNI smoke tests (host builds, not Android hardware):
 - Catalog Qwen3.5-0.8B Q4_0, reused handle: short titles and numbered lines,

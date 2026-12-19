@@ -1,7 +1,9 @@
 # ArcaneIntellect 本地 AI 模块任务仓库
 
 > 定位：本仓库是「本地 AI 模块」的自包含任务包，包含 **JNI 原生源码 + Kotlin 模块源码 + AIDL + 单测 + 设计稿**。
-当前交付包含 Qwen3.5 非思考模式、翻译回显校验、流式语音识别及新版分页 AIDL。主工程集成时将 `module/kotlin/`、`module/aidl/`、`module/test/` 分别覆盖到 `app/src/main/java/`、`app/src/main/aidl/`、`app/src/test/java/`，并将 `out/arm64-v8a/` 放到 `app/src/main/jniLibs/arm64-v8a/`。测试所用主工程提交、模型和产物哈希见 [BUILD-INFO.txt](BUILD-INFO.txt)。
+当前交付包含 Qwen3.5 非思考模式、翻译回显校验、流式语音识别、新版分页 AIDL，以及 Hy-MT3 1.8B 专用离线翻译模型（含 `evaluation/` 日语短句回归评测）。主工程集成时将 `module/kotlin/`、`module/aidl/`、`module/test/` 分别覆盖到 `app/src/main/java/`、`app/src/main/aidl/`、`app/src/test/java/`，并将 `out/arm64-v8a/` 放到 `app/src/main/jniLibs/arm64-v8a/`。测试所用主工程提交、模型和产物哈希见 [BUILD-INFO.txt](BUILD-INFO.txt)。
+
+> **待另一台机器检查**：Hy-MT3 的 Kotlin 支持已同步并集成（主工程 `5a5d452`，1065 单测通过），但其评测跑在 macOS 主机 dylib 上，**尚未在随库的 Android `libai_engine.so`（llama.cpp 3ba1ce0）上验证能否加载 Hy-MT3 GGUF**。请用现有 `.so` 验证 `nativeLoad/nativeGenerate`；若 llama.cpp 版本不含 Hy-MT3 架构支持，需重编译 `.so` 并更新 `BUILD-INFO.txt` 与 `out/arm64-v8a/`。详见 BUILD-INFO.txt 的 CHECK REQUEST 段。
 
 ## 背景
 
