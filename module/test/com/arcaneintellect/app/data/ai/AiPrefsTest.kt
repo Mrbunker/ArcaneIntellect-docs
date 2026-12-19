@@ -52,10 +52,10 @@ class AiPrefsTest {
     }
 
     @Test
-    fun `安装识别模型后自动打开自动识别`() {
+    fun `安装识别模型后不自动打开自动识别`() {
         assertFalse(AiPrefs.autoAsr.value)
         AiPrefs.onAsrModelInstalled()
-        assertTrue(AiPrefs.autoAsr.value)
+        assertFalse("装好模型也不能默认自动识别，必须用户手动开启", AiPrefs.autoAsr.value)
         assertFalse(AiPrefs.autoAsrUserOff.value)
     }
 
@@ -70,13 +70,12 @@ class AiPrefsTest {
         assertTrue(AiPrefs.autoAsrUserOff.value)
 
         AiPrefs.onAsrModelInstalled()
-        assertFalse("手动关闭后不应被自动打开", AiPrefs.autoAsr.value)
+        assertFalse("任何情况下都不应被自动打开", AiPrefs.autoAsr.value)
 
-        // 再次手动打开会清掉标记，之后安装模型可再次自动打开
+        // 用户手动打开后，装模型也不应改变其选择
         AiPrefs.setAutoAsr(true)
-        assertFalse(AiPrefs.autoAsrUserOff.value)
-        AiPrefs.setAutoAsr(false) // 又关了
-        assertTrue(AiPrefs.autoAsrUserOff.value)
+        AiPrefs.onAsrModelInstalled()
+        assertTrue(AiPrefs.autoAsr.value)
     }
 
     @Test

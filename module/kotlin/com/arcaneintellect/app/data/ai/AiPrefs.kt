@@ -12,7 +12,7 @@ import kotlinx.coroutines.flow.asStateFlow
  * 默认值（设计稿 §11.2 / §14）：
  *  - 总开关默认开（没装模型时功能自然全部退回原文，不会打扰用户）；
  *  - 「总是显示原文」关；「自动翻译标题与文件名」开；「首页卡片标题（Feed）」开；「自动翻译字幕」开；
- *  - 「自动识别无字幕曲目」关；任一 ASR 模型安装完成自动打开，用户手动关闭过则不再自动打开；
+ *  - 「自动识别无字幕曲目」关，**下载模型后也不自动打开**，必须用户手动开启；
  *  - 「仅 Wi-Fi 下自动识别」开；「仅 Wi-Fi 下载模型」开。
  *
  * 未初始化时也保持可用（内存态），便于 JVM 单测直接调用 [resetForTest]。
@@ -147,13 +147,14 @@ object AiPrefs {
     }
 
     /**
-     * 任一 ASR 模型安装完成（下载或导入）时调用：
-     * 用户没手动关闭过就自动打开「自动识别无字幕曲目」。
+     * 任一 ASR 模型安装完成（下载或导入）时调用。
+     *
+     * 按用户要求，「自动识别无字幕曲目」**不默认执行**：
+     * 装好模型后仍保持关闭，必须用户在设置页手动打开。
+     * 保留此方法供将来做「安装完成」提示，但不再改变自动识别开关。
      */
     fun onAsrModelInstalled() {
-        if (_autoAsrUserOff.value) return
-        _autoAsr.value = true
-        persist { putBoolean(KEY_AUTO_ASR, true) }
+        // 不再自动打开自动识别；用户需手动开启「自动识别无字幕曲目」。
     }
 
     fun setAutoAsrWifiOnly(value: Boolean) {

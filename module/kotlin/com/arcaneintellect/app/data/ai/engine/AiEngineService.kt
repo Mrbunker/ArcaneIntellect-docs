@@ -50,6 +50,15 @@ class AiEngineService : Service() {
     private val jobs = ConcurrentHashMap<Int, Job>()
     private val nextJobId = AtomicInteger(1)
 
+    /**
+     * 当前真正在 native 层跑的 ASR job id。
+     * sherpa-onnx 的取消信号是全局单例（g_cancel），必须只允许「当前 job」触发，
+     * 否则旧任务的取消会把新任务的识别一起干掉（表现为换作品后识别失败）。
+     * 仅由 executor 线程写，Binder 线程读，因此用 @Volatile。
+     */
+    @Volatile
+    private var activeNativeJobId: Int = -1
+
     private val binder = object : IAiEngine.Stub() {
         override fun isAvailable(): Boolean = LlamaBridge.available
 
@@ -77,12 +86,30 @@ class AiEngineService : Service() {
                     if (old.finishedAt in 1..cutoff) jobs.remove(id, old)
                 }
             }
+
+            // 同一时刻 native 只能跑一个识别任务。新作品到来时先把旧任务真正取消掉，
+            // 否则旧任务会一直占着 executor 线程，新任务只能排队（表现为「第二个识别失败」）。
+            // 这里只取消仍在 native 中的旧任务；已结束的任务保持结果供客户端读取。
+            jobs.forEach { (id, old) ->
+                synchronized(old) {
+                    if (old.state == "running") {
+                        old.state = "cancelled"
+                        old.message = "已取消"
+                        // 只有当前 native job 才允许触发全局取消信号；
+                        // 旧任务若已排队但还没进 native，不需要碰 native。
+                        if (old.inNative && id == activeNativeJobId) {
+                            runCatching { SherpaBridge.nativeCancelTranscribe() }
+                        }
+                    }
+                }
+            }
+
             val jobId = nextJobId.getAndIncrement()
             val job = Job()
             jobs[jobId] = job
             executor.submit {
                 try {
-                    if (synchronized(job) { job.state == "running" }) transcribeInternal(job, modelId, pcmPath)
+                    if (synchronized(job) { job.state == "running" }) transcribeInternal(jobId, job, modelId, pcmPath)
                 } catch (e: Exception) {
                     synchronized(job) {
                         if (job.state == "running") {
@@ -141,7 +168,11 @@ class AiEngineService : Service() {
                 if (job.state == "running") {
                     job.state = "cancelled"
                     job.message = "已取消"
-                    if (job.inNative) runCatching { SherpaBridge.nativeCancelTranscribe() }
+                    // sherpa-onnx 的取消信号是全局单例，只允许当前 native job 触发。
+                    // 旧任务 / 已排队还没进 native 的任务不能碰，否则会误杀新作品的识别。
+                    if (job.inNative && jobId == activeNativeJobId) {
+                        runCatching { SherpaBridge.nativeCancelTranscribe() }
+                    }
                 } else {
                     jobs.remove(jobId, job)
                 }
@@ -221,7 +252,7 @@ class AiEngineService : Service() {
 
     // ─────────────────────────── 语音识别 ───────────────────────────
 
-    private fun transcribeInternal(job: Job, modelId: String, pcmPath: String) {
+    private fun transcribeInternal(jobId: Int, job: Job, modelId: String, pcmPath: String) {
         fun finishError(message: String) {
             synchronized(job) {
                 if (job.state == "cancelled") return
@@ -276,6 +307,8 @@ class AiEngineService : Service() {
             if (job.state != "running") return
             job.inNative = true
         }
+        // 登记当前 native job：只有它有权触发全局取消信号。
+        activeNativeJobId = jobId
         val result = runCatching {
             SherpaBridge.nativeTranscribe(
                 modelDir = modelDir,
@@ -288,13 +321,21 @@ class AiEngineService : Service() {
                             if (job.state == "running") {
                                 job.progress = percent.coerceIn(0, 99)
                             } else if (job.state == "cancelled") {
-                                SherpaBridge.nativeCancelTranscribe()
+                                // 只有当前 native job 的取消回调才允许再次通知 native，
+                                // 避免旧任务的残留回调误杀新任务。
+                                if (activeNativeJobId == jobId) {
+                                    runCatching { SherpaBridge.nativeCancelTranscribe() }
+                                }
                             }
                         }
                     }
                 }
             )
         }.getOrElse { "ERROR:${it.message ?: "识别失败"}" }
+        // native 已返回，注销登记；仅当仍属于自己的登记才清理，避免极端时序下清掉新任务。
+        if (activeNativeJobId == jobId) activeNativeJobId = -1
+
+        synchronized(job) { job.inNative = false }
 
         synchronized(job) {
             if (job.state == "cancelled") return

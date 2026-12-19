@@ -131,6 +131,7 @@ object AiEngineClient {
         val engine = awaitService() ?: return@withContext TranscribeOutcome(false, "推理服务不可用")
         val jobId = runCatching { engine.startTranscribe(modelId, pcmPath) }.getOrDefault(-1)
         if (jobId <= 0) return@withContext TranscribeOutcome(false, "无法启动识别任务")
+        var finishedNormally = false
         try {
             val result = withTimeoutOrNull(30L * 60L * 1000L) {
                 var outcome: TranscribeOutcome? = null
@@ -160,7 +161,10 @@ object AiEngineClient {
                             }
                             val next = obj.optInt("next", -1)
                             if (next > offset) offset = next
-                            else outcome = TranscribeOutcome(true, segments = segments)
+                            else {
+                                finishedNormally = true
+                                outcome = TranscribeOutcome(true, segments = segments)
+                            }
                         }
                         "error" -> outcome = TranscribeOutcome(
                             false,
@@ -173,7 +177,9 @@ object AiEngineClient {
             }
             result ?: TranscribeOutcome(false, "识别超时")
         } finally {
-            runCatching { engine.cancelTranscribe(jobId) }
+            // 正常完成不取消。异常/超时/进程断开时才通知服务端释放 native 任务，
+            // 避免正常结果刚落库就误触发全局取消、影响下一个作品的识别。
+            if (!finishedNormally) runCatching { engine.cancelTranscribe(jobId) }
         }
     }
 
