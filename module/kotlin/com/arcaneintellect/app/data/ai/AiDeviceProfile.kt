@@ -87,8 +87,8 @@ data class AiDeviceProfile(
         DeviceTier.LOW -> "建议下载 Qwen3.5 0.8B（可用 · 速度较慢）与 SenseVoice 语音识别"
         DeviceTier.MID -> "建议下载 Qwen3.5 0.8B（推荐）与 SenseVoice 语音识别；2B 模型速度较慢"
         DeviceTier.HIGH ->
-            if (effectiveRamGb >= 16) "设备性能充足：推荐 Qwen3.5 0.8B，也可尝试 2B / 4B 高质量模型"
-            else "设备性能良好：推荐 Qwen3.5 0.8B，2B 可作为高质量选项"
+            if (effectiveRamGb >= 16) "设备性能充足：翻译质量优先选 Hy-MT3 1.8B，求快选 Qwen3.5 0.8B；也可尝试 2B / 4B"
+            else "设备性能良好：翻译质量优先选 Hy-MT3 1.8B，求快选 Qwen3.5 0.8B，2B 可作高质量选项"
     }
 
     companion object {

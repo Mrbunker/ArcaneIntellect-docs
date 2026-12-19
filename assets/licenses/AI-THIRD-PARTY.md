@@ -19,6 +19,7 @@
 | 模型 | 上游仓库 | 许可 |
 |---|---|---|
 | Qwen3.5 0.8B（Q4_0 / Q8_0） | `ggml-org/Qwen3.5-0.8B-GGUF` | Apache-2.0 |
+| Hy-MT3 1.8B（Q4_K_M，腾讯混元专用翻译模型） | `tencent/Hy-MT3-1.8B-GGUF` | Apache-2.0 |
 | Qwen3.5 2B（UD-Q4_K_XL） | `unsloth/Qwen3.5-2B-GGUF` | Apache-2.0 |
 | Qwen3.5 4B（Q4_K_M） | `ggml-org/Qwen3.5-4B-GGUF` | Apache-2.0 |
 | Qwen3 0.6B（Q4_0） | `ggml-org/Qwen3-0.6B-GGUF` | Apache-2.0 |

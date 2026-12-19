@@ -11,7 +11,7 @@
 | # | 决策项 | 结论 |
 |---|---|---|
 | D1 | 推理位置 | **全部本地**。除下载模型外，AI 功能不产生任何网络请求；音频与文本不出设备 |
-| D2 | 翻译运行时 | **llama.cpp（≥ b12343，含 `qwen35` 支持，M0 锁定 commit）+ GGUF 多模型目录**：`Qwen3.5-0.8B Q4_0`（官方 ggml-org，563MB，默认）/ `Qwen3.5-0.8B Q8_0`（834MB）/ `Qwen3.5-2B UD-Q4_K_XL`（Unsloth，1.34GB，高质量）/ `Qwen3.5-4B Q4_K_M`（官方，3.03GB，16GB 旗舰专属）/ `Qwen3-0.6B`、`Qwen3-1.7B`（轻量 / 兼容回退），详见 §4.1 |
+| D2 | 翻译运行时 | **llama.cpp（≥ b12343，含 `qwen35` / `hunyuan-dense` 支持，M0 锁定 commit）+ GGUF 多模型目录**：`Qwen3.5-0.8B Q4_0`（官方 ggml-org，563MB，默认）/ `Qwen3.5-0.8B Q8_0`（834MB）/ `Qwen3.5-2B UD-Q4_K_XL`（Unsloth，1.34GB，高质量）/ `Qwen3.5-4B Q4_K_M`（官方，3.03GB，16GB 旗舰专属）/ `Qwen3-0.6B`、`Qwen3-1.7B`（轻量 / 兼容回退）/ `Hy-MT3-1.8B Q4_K_M`（腾讯混元专用翻译模型，1.35GB，日语短句质量优先推荐），详见 §4.1 |
 | D3 | 语音识别运行时 | **sherpa-onnx + SenseVoice-Small int8（默认，约 229MB）+ Dolphin Base CTC int8（约 105MB，超轻量备选）+ Silero VAD（629KB，随 APK）** |
 | D4 | 模型分发 | **不随 APK**。内置模型目录 + 应用内下载（主源 + 国内镜像，可断点续传、SHA-256 校验，链接固定 revision），翻译模型支持本地 GGUF 导入；下载源见 §4.1.1 |
 | D5 | 设备优选推荐 | 数据驱动的规则评分（总内存、位数、低内存标记），**不跑 benchmark**；模型清单自带内存门槛，规则可随目录数据调整 |
@@ -57,10 +57,13 @@
 | 翻译（高质量） | 同上 | `Qwen3.5-2B` | UD-Q4_K_XL GGUF，1.34GB | Unsloth 动态量化；8 Gen 2 约 10–16 tok/s |
 | 翻译（旗舰） | 同上 | `Qwen3.5-4B` | Q4_K_M GGUF，3.03GB | 官方 ggml-org；16GB 旗舰专属，约 5–8 tok/s |
 | 翻译（轻量/兼容） | 同上 | `Qwen3-0.6B` / `Qwen3-1.7B` | Q4_0 429MB / Q4_K_M 1.28GB | 老机超轻量 / `qwen35` 回退 |
+| 翻译（专用/质量优先） | 同上 | `Hy-MT3-1.8B`（腾讯混元，`hunyuan-dense` 架构） | Q4_K_M GGUF，1.35GB | 102 语种专用翻译；日语短句回归 8/12 通过（Qwen3.5-0.8B 为 1/12），12GB+ 设备推荐 |
 | 语音识别（默认） | sherpa-onnx（离线识别器 + VAD） | `SenseVoice-Small` | int8 ONNX 239MB + `tokens.txt` 316KB | 中/英/日/韩/粤，带 token 时间戳；老机 RTF 约 0.06 |
 | 语音识别（轻量） | 同上 | `Dolphin Base CTC` | int8 ONNX 104MB + `tokens.txt` 505KB | 40+ 语种、含日语与中文方言；超轻量备选 |
 
 **为什么用 Qwen3.5 而不是 Qwen3**：Qwen3.5-0.8B / 2B / 4B 是同尺寸的下一代模型（Apache-2.0），采用混合 Gated DeltaNet + attention 架构，只有 1/4 层保留增长的 KV 缓存，2B / 4B 的 KV 开销远低于 Qwen3-1.7B；WMT24++ 多语翻译基准 0.8B→2B→4B 逐级提升（官方卡：27.2 / 45.8 / 66.6，思考模式口径），足够覆盖「小而快 → 高质量 → 旗舰」三档。**待验证**：`qwen35` 架构需 llama.cpp 支持（第三方实测提示需 `b12343` 或更新，M0 锁定一个具体版本 commit 并实测 0.8B/2B/4B 三个文件）。**回退**：若固定版本不支持 `qwen35` 或速度不达标，把 `qwen3.5-*` 标灰，默认切到 `Qwen3-1.7B Q4_K_M`（官方 ggml-org，1.28GB），代码不变，只换 `AiModelCatalog` 配置。
+
+**为什么加 Hy-MT3**：Hy-MT3 是腾讯混元第三代多语翻译模型（`hunyuan-dense` 架构，102 语种，Apache-2.0），作为**专用翻译模型**与通用小模型并存。仓库 `evaluation/` 的 12 条日语短句（Tatoeba，CC BY 2.0 FR）回归显示：Hy-MT3-1.8B Q4_K_M 通过 8/12，Qwen3.5-0.8B Q4_0 仅 1/12（后者多次错译施受关系、量词与否定）。因此 12GB+ 设备的翻译质量优先推荐 Hy-MT3，求快仍用 Qwen3.5-0.8B。Hy-MT3 走**单段翻译提示词**（`AiPrompt.hyMtUserPrompt` / `parseHyMt`，`top_p=0.6`），标题不套本地短语规则而由模型整体翻译；其余模型沿用编号批量的字幕提示词。该模型已在 Android 11 arm64 模拟器上用随库 `.so` 完成 `nativeLoad/nativeGenerate/nativeFree` 兼容性验证（见任务仓库 `BUILD-INFO.txt`），小样本结果仅供版本回归，真机耗时与准确率待单独测量。
 
 **为什么 ASR 不用 Qwen 系**：Qwen3-ASR 0.6B 的 ONNX int8 包约 1.9GB、RTF 约 0.5 以上，体积与耗时都不适合手机端；SenseVoice 在 1/8 体积下 RTF 约 0.06 且自带时间戳，是端侧离线字幕的事实选择。
 
@@ -78,6 +81,7 @@ Qwen3.5 仍带思考模式（0.8B 默认关，2B 默认开），开启时 2B 会
 | 组件 | 许可 | 处置 |
 |---|---|---|
 | Qwen3.5-0.8B / 2B / 4B、Qwen3-0.6B / 1.7B | Apache-2.0 | 模型下载确认弹窗展示许可名与链接；`assets/licenses/` 补声明 |
+| Hy-MT3-1.8B GGUF（腾讯混元） | Apache-2.0（官方 GGUF 仓库 `tencent/Hy-MT3-1.8B-GGUF` @ `02969629` 标注） | 同上；设置页署名「腾讯混元」，下载弹窗展示仓库 LICENSE.txt 链接 |
 | Dolphin Base | Apache-2.0 | 同上 |
 | Unsloth Qwen3.5-2B 量化 | Apache-2.0（跟随基础模型） | 注明量化方 Unsloth 与基础模型 |
 | SenseVoice-Small | 以所下载仓库的 LICENSE 为准（HF 仓库 LICENSE 仅 71 字节，M0 下载时核对；如为 FunASR Model License 则保留署名与声明） | 保留模型名与版权声明，`assets/licenses/LICENSE-SenseVoice.txt` |
@@ -253,6 +257,7 @@ data class AiModelSpec(
 | `qwen3.5-4b-q4` | Qwen3.5-4B Q4_K_M（ggml-org 官方转换） | 3,032,091,584 B（约 3.03GB） | 16 / 16GB | **16GB 旗舰专属 · 极致质量**；8 Gen 2 约 5–8 tok/s，一首字幕 2–3 分钟，UI 标注「很慢，仅建议离线高质量场景」 |
 | `qwen3-0.6b-q4` | Qwen3-0.6B Q4_0（ggml-org） | 428,970,080 B（约 429MB） | 4 / 6GB | **超轻量 / 老机**；质量有限但最快，必须 `/no_think` |
 | `qwen3-1.7b-q4` | Qwen3-1.7B Q4_K_M（ggml-org） | 1,282,439,264 B（约 1.28GB） | 8 / 12GB | **旧架构兼容回退**（`qwen35` 不可用时的替代），质量介于 0.8B 与 2B 之间 |
+| `hy-mt3-1.8b-q4` | Hy-MT3-1.8B Q4_K_M（腾讯混元，`hunyuan-dense`） | 1,348,432,160 B（约 1.35GB） | 8 / 12GB | **专用翻译 · 质量优先推荐**；日语短句回归 8/12，单段提示词 + `top_p=0.6`，12GB+ 设备优先 |
 
 **ASR 模型**（sherpa-onnx / ONNX；Silero VAD 随 APK 内置，不单独下载）：
 
@@ -262,7 +267,8 @@ data class AiModelSpec(
 | `dolphin-base-int8` | Dolphin Base CTC int8（40+ 语种 / 中文方言，含日语） | `model.int8.onnx` 103,729,802 B（约 99MB）+ `tokens.txt` 504,662 B | 4 / 6GB | **超轻量备选**；约为 SenseVoice 的 43% 体积，识别质量以 M3 真机实测为准 |
 
 - `isDefault` 决定「推荐」角标与排序，每类唯一。上表字节数、SHA-256 均来自 2026-12-19 Hugging Face API 的 LFS 元数据（见 §4.1.1），`tokens.txt` 等非 LFS 小文件的 SHA-256 在 M1 落目录常量时计算。
-- 许可：Qwen3.5 / Qwen3 / Dolphin 为 Apache-2.0；SenseVoice 以下载仓库 LICENSE 为准（FunASR 模型许可，保留署名，随 `assets/licenses/` 附带）。
+- 许可：Qwen3.5 / Qwen3 / Hy-MT3 / Dolphin 为 Apache-2.0；SenseVoice 以下载仓库 LICENSE 为准（FunASR 模型许可，保留署名，随 `assets/licenses/` 附带）。
+- Hy-MT3 走独立提示词分支：`AiTranslateScheduler.translateWithModel` 对 `hy-mt3-1.8b-q4` 用 `hyMtUserPrompt` 单段翻译、逐条生成（`AiEngineService` 采样 `top_p=0.6`），标题不套本地短语规则（模型整体翻译更准）；其余模型沿用编号批量字幕提示词。
 - 回退：M0 若固定版本 llama.cpp 不支持 `qwen35`，把 `qwen3.5-*` 标灰提示「当前版本暂不支持」，默认改为 `qwen3-1.7b-q4`，不删条目。
 - 首页/详情页的普通用户只看到「推荐 / 高质量 / 16GB 旗舰专属 / 超轻量」四档标签，不出现参数黑话；`qwen3-1.7b-q4` 标注「兼容备选」。
 
@@ -280,6 +286,7 @@ data class AiModelSpec(
 | Qwen3-0.6B Q4_0 | `ggml-org/Qwen3-0.6B-GGUF` @ `afe8ad3577aa22500b3cd1c880f153b3b0e1cae8` | `Qwen3-0.6B-Q4_0.gguf` | `da2572f16c06133561ce56accaa822216f2391ef4d37fba427801cd6736417d4` |
 | Qwen3-1.7B Q4_K_M | `ggml-org/Qwen3-1.7B-GGUF` @ `daeb8e2d528a760970442092f6bf1e55c3b659eb` | `Qwen3-1.7B-Q4_K_M.gguf` | `d2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5` |
 | Qwen3.5-2B UD-Q4_K_XL | `unsloth/Qwen3.5-2B-GGUF` @ `f6d5376be1edb4d416d56da11e5397a961aca8ae` | `Qwen3.5-2B-UD-Q4_K_XL.gguf` | `0af96165ea615bea39a04118d63f0b6d35908aea850ee4a51aa6151d851b8b35` |
+| Hy-MT3-1.8B Q4_K_M | `tencent/Hy-MT3-1.8B-GGUF` @ `02969629feae5b30a9c084179517a5de188f8862` | `Hy-MT3-1.8B-Q4_K_M.gguf` | `bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942` |
 
 URL 模板：`https://huggingface.co/<repo>/resolve/<revision>/<file>`（镜像：`https://hf-mirror.com/<repo>/resolve/<revision>/<file>`）。
 例：`https://huggingface.co/ggml-org/Qwen3.5-0.8B-GGUF/resolve/1c0b5292de5ccd62235595d1557c0d70d46c3d9d/Qwen3.5-0.8B-Q4_0.gguf`
@@ -427,6 +434,7 @@ enum class ModelFit { PRIMARY, GOOD, USABLE, BLOCKED }
 ```
 
 - 采样参数：`temperature 0.2–0.3`、`top_p 0.8`、`top_k 20`、`repeat_penalty 1.05`；`n_ctx 2048`（批量字幕可到 3072）；`n_threads = min(4, 大核数)`；`n_predict` 上限按批长度设（防跑飞）。
+- **Hy-MT3 专用分支**：`hy-mt3-1.8b-q4` 不走上述编号批量格式，而是每条源文本单独一次 `generate`，用 `AiPrompt.hyMtUserPrompt`（「将以下文本翻译为简体中文，只输出翻译结果，不额外解释」）、空 system、`maxTokens 512`、`n_ctx 2048`、`temperature 0.7`、`top_p 0.6`；输出经 `AiPrompt.parseHyMt` 清洗（剥 `<think>`、去回显）。标题翻译对它禁用本地短语规则（`allowPhraseRules=false`），由模型整体翻译。
 - 输出解析：按行匹配 `^\s*(\d+)\s*[|｜:：.、]\s*(.+)$`；校验编号集合与条数。
   - 按编号写回有效译文，忽略多余编号。
   - 缺失、空白或近似回显的行各自用单句提示重试一次（`temperature 0.1`）。仍失败时保留原文并进入 10 分钟冷却。
@@ -727,7 +735,7 @@ IDLE → DECODING(进度) → RECOGNIZING(进度) → TRANSLATING(行进度) →
    - 已下载模型占用（合计+明细，点击管理同上）；
    - AI 译文缓存（标题/文件名 + 字幕）占用 + 「清除译文缓存」；AI 字幕占用 + 「清除 AI 字幕」；
    - 说明：模型不随系统清缓存删除，卸载 App 才会清空。
-8. **开源许可**：Qwen3.5 / Qwen3 / Dolphin / SenseVoice / sherpa-onnx / llama.cpp / Silero VAD 的许可名、链接、署名文本（或并入关于页）。
+8. **开源许可**：Qwen3.5 / Qwen3 / Hy-MT3（腾讯混元）/ Dolphin / SenseVoice / sherpa-onnx / onnxruntime / llama.cpp / Silero VAD 的许可名、链接、署名文本（或并入关于页）。
 
 ### 11.3 其它界面
 
