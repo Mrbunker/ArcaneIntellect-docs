@@ -250,6 +250,9 @@ Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeGenerate(
         tokens.erase(tokens.begin(), tokens.begin() + drop);
     }
 
+    // Each translation starts an independent conversation, even when reusing the model.
+    llama_memory_clear(llama_get_memory(session->ctx), true);
+
     // 4. prefill：按 n_batch 分块喂入
     for (size_t off = 0; off < tokens.size(); off += static_cast<size_t>(session->n_batch)) {
         const int chunk = static_cast<int>(
@@ -264,7 +267,8 @@ Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeGenerate(
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     llama_sampler * chain = llama_sampler_chain_init(sparams);
-    llama_sampler_chain_add(chain, llama_sampler_init_penalties(64, penalty, 0.0f, 0.0f));
+    llama_sampler_chain_add(chain, llama_sampler_init_penalties(
+            llama_vocab_n_tokens(session->vocab), 64, penalty, 0.0f, 0.0f));
     llama_sampler_chain_add(chain, llama_sampler_init_top_k(topKc));
     llama_sampler_chain_add(chain, llama_sampler_init_top_p(topPc, 1));
     llama_sampler_chain_add(chain, llama_sampler_init_temp(temp));

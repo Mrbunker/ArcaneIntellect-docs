@@ -37,7 +37,6 @@
    - 设置环境变量 `SHERPA_ONNXRUNTIME_LIB_DIR=<静态包>/lib`、`SHERPA_ONNXRUNTIME_INCLUDE_DIR=<静态包>/include`
 4. **NNAPI 头文件冲突**：`ANDROID_PLATFORM=android-28` 时 `session.cc` 会 `#include "nnapi_provider_factory.h"`。若把 onnxruntime Android 动态包里的 `headers/` 整个加进 include 路径，会与静态包的 `onnxruntime_c_api.h` 重复定义。Windows 端尝试 `ANDROID_PLATFORM=android-26` 规避（此时条件 `__ANDROID_API__ >= 27` 不成立，不需要该头文件）。**另一台机器若内存充足可尝试只提取单个 `nnapi_provider_factory.h` 并打补丁，或直接用 API 26 保持与 Windows 端一致。**
 5. **内存不足**：14GB 机器 `-j 8` 会 OOM（clang 进程挂起，对象文件数停滞）。建议 `-j 2` 或 `-j 1`。
-6. `build.sh` 是通用模板，**未适配上述预下载/环境变量路径**，建议另一台机器按本 README 手写 cmake 命令，或先修改 `build.sh` 再跑。
 
 ## 任务步骤
 
@@ -50,45 +49,23 @@ git clone --depth 1 --branch v1.12.14 https://github.com/k2-fsa/sherpa-onnx.git
 ```
 下载 onnxruntime 静态包：`https://github.com/csukuangfj/onnxruntime-libs/releases/download/v1.17.1/onnxruntime-android-arm64-v8a-static_lib-1.17.1.zip`
 
-### 2. 编译 llama.cpp 静态库
-```bash
-cmake -S llama.cpp -B build/llama -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared \
-  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_SERVER=OFF
-cmake --build build/llama --target libllama.a -j2
-```
+### 2–4. 编译 Android arm64 Release 原生库
 
-### 3. 编译 sherpa-onnx C API 静态库
-先预下载依赖到 `~/Downloads/`（文件名规则见 `cmake/<dep>.cmake`），然后：
+从本仓库根目录运行。设定 `ANDROID_NDK_HOME`、`LLAMA_SRC`、`SHERPA_SRC` 和 `ORT_ROOT` 为 NDK、两个上游源码目录和解压后包含 `include/`、`lib/` 的 ONNX Runtime 目录的绝对路径。CMake 通过上游 target 构建并链接静态依赖。
+
 ```bash
-export SHERPA_ONNXRUNTIME_LIB_DIR=/path/to/ort-static/lib
-export SHERPA_ONNXRUNTIME_INCLUDE_DIR=/path/to/ort-static/include
-cmake -S sherpa-onnx -B build/sherpa -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+export SHERPA_ONNXRUNTIME_INCLUDE_DIR="$ORT_ROOT/include"
+export SHERPA_ONNXRUNTIME_LIB_DIR="$ORT_ROOT/lib"
+cmake -S jni -B build/engine -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared \
   -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
-  -DSHERPA_ONNX_ENABLE_PYTHON=OFF -DSHERPA_ONNX_ENABLE_TESTS=OFF -DSHERPA_ONNX_ENABLE_CHECK=OFF \
-  -DSHERPA_ONNX_ENABLE_PORTAUDIO=OFF -DSHERPA_ONNX_ENABLE_WEBSOCKET=OFF \
-  -DSHERPA_ONNX_ENABLE_C_API=ON -DSHERPA_ONNX_ENABLE_JNI=OFF \
-  -DSHERPA_ONNX_ENABLE_SPEAKER_DIARIZATION=OFF \
-  -DSHERPA_ONNX_USE_PRE_INSTALLED_ONNXRUNTIME_IF_AVAILABLE=ON
-cmake --build build/sherpa --target sherpa-onnx-c-api -j2
+  -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_CPU_ARM_ARCH=armv8-a \
+  -DLLAMA_SRC="$LLAMA_SRC" -DSHERPA_SRC="$SHERPA_SRC"
+cmake --build build/engine --target ai_engine -j2
 ```
 
-### 4. 编译 libai_engine.so
-本仓库 `jni/CMakeLists.txt` 需要传入 `LLAMA_SRC` / `LLAMA_BUILD_DIR` / `SHERPA_SRC` / `SHERPA_BUILD_DIR`：
-```bash
-cmake -S jni -B build/engine -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DLLAMA_SRC=/path/to/llama.cpp -DLLAMA_BUILD_DIR=/path/to/build/llama \
-  -DSHERPA_SRC=/path/to/sherpa-onnx -DSHERPA_BUILD_DIR=/path/to/build/sherpa
-cmake --build build/engine -j2
-```
-产物：`build/engine/libai_engine.so`。若 JNI 代码因上游 API 字段变化编译失败，以**锁定版本的头文件**为准修正 `jni/*.cpp`，JNI 函数名与返回格式不能变（见 `reference/`）。
+产物为 `build/engine/libai_engine.so`。发布时使用同一 NDK 的 `llvm-strip --strip-unneeded` 处理该库，并随包放入该 NDK 的 arm64 `libc++_shared.so`。
 
 ### 5. 提交产物
 把 `libai_engine.so`（以及链入的 `libc++_shared.so`，若有）放到本仓库 `out/arm64-v8a/`，并提交：

@@ -1,0 +1,24 @@
+Target: Android arm64-v8a, API 26, Release, CPU armv8-a
+Android NDK: r27d (27.3.13750724)
+CMake: 3.31.6; Ninja: 1.13.2
+llama.cpp: 3ba1ce0e28d991800e1585b7d3533f77213939d6
+sherpa-onnx: v1.12.14 (26aa2fa93210376a89de3a65a1a4dd320c37f5e9)
+ONNX Runtime: 1.17.1, onnxruntime-android-arm64-v8a-static_lib-1.17.1.zip
+Build instructions: README.md, steps 2–4.
+
+File (out/arm64-v8a/)    Size (bytes)    SHA-256
+libai_engine.so          20028032        2c76d51346038d0b027faf82d3ca517fce03d2d7284f7679ee36f6a6e10f6eef
+libc++_shared.so          1794776        d523468d62d9b603cb3354294d70d4b2feabf2c3f1e43b0c96c9aabf32813708
+
+ELF verification (NDK llvm-readelf, after stripping libai_engine.so):
+Both files are ELF64 AArch64 shared objects with 0x4000-aligned LOAD segments.
+DT_NEEDED for libai_engine.so: libandroid.so, liblog.so, libm.so, libdl.so,
+libc++_shared.so, libc.so. The bundled C++ runtime comes from the same NDK.
+Exported JNI bridge methods:
+  Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeLoad
+  Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeGenerate
+  Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeFree
+  Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeTranscribe
+  Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeCancelTranscribe
+
+App integration and Android device inference have not been tested in this build repository.

@@ -40,7 +40,6 @@ std::mutex g_mutex;                       // 同一时刻只有一次识别
 std::atomic<bool> g_cancel{false};        // 取消标志（nativeCancelTranscribe 置位）
 
 // 当前回调的全局引用（识别期间有效；结束时释放）
-JavaVM * g_vm = nullptr;
 jobject g_callback = nullptr;
 jmethodID g_onProgress = nullptr;
 
@@ -324,11 +323,6 @@ std::string transcribeInternal(
 } // namespace
 
 extern "C" {
-
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM * vm, void * /*reserved*/) {
-    g_vm = vm;
-    return JNI_VERSION_1_6;
-}
 
 JNIEXPORT jstring JNICALL
 Java_com_arcaneintellect_app_data_ai_engine_SherpaBridge_nativeTranscribe(
