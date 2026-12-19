@@ -228,7 +228,22 @@ Java_com_arcaneintellect_app_data_ai_engine_LlamaBridge_nativeGenerate(
         promptBuf.assign(raw.begin(), raw.end());
         promptLen = static_cast<int>(raw.size());
     }
-    const std::string prompt(promptBuf.data(), static_cast<size_t>(promptLen));
+    std::string prompt(promptBuf.data(), static_cast<size_t>(promptLen));
+
+    // Qwen3 / Qwen3.5 非思考模式强制：部分 GGUF 内嵌的是旧版 chat template，
+    // 没有 enable_thinking 分支，会在 assistant 轮直接进入 <think> 思考，
+    // 用日文分析吃光 maxTokens，译文只剩半截 → 界面表现为「日文+中文混杂」。
+    // 这里统一在 assistant 轮开头补一个空 think 块，强制跳过思考直接输出译文。
+    if (prompt.find("<|im_start|>assistant") != std::string::npos &&
+        prompt.find("</think>") == std::string::npos) {
+        size_t tail = prompt.size();
+        while (tail > 0 && (prompt[tail - 1] == '\n' || prompt[tail - 1] == '\r' ||
+                            prompt[tail - 1] == ' ' || prompt[tail - 1] == '\t')) --tail;
+        if (tail >= 7 && prompt.compare(tail - 7, 7, "<think>") == 0) {
+            prompt.erase(tail - 7); // 模板已开 <think>：去掉，换成空块
+        }
+        prompt += "<think>\n\n</think>\n\n";
+    }
 
     // 2. 分词（add_special=true 让模板里的 BOS 由分词器补）
     const int n_tokens_neg = -llama_tokenize(
