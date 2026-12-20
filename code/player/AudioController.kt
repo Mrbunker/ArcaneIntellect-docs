@@ -7,12 +7,12 @@ import com.arcaneintellect.app.data.audio.LocalAudioProxy
 import com.arcaneintellect.app.data.audio.TrackCacheLedger
 import com.arcaneintellect.app.data.audio.AudioCacheStore
 import com.arcaneintellect.app.data.download.DownloadSources
-import com.arcaneintellect.app.data.download.DownloadStore
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.media.PlaybackParams
+import android.net.Uri
 import android.os.PowerManager
 import android.os.SystemClock
 import com.arcaneintellect.app.data.model.Track
@@ -26,68 +26,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-
-/** 播放器对外暴露的状态（供迷你播放器与全屏播放器共同消费） */
-data class PlayerState(
-    val workId: Int = 0,
-    /**
-     * 作品的 RJ 号（DLsite 作品号，如 `<WORK_ID>`）。
-     *
-     * 与 [workId] 一起带在状态里，是为了让**文件树与字幕**能用它做本地缓存的键：
-     * 冷启动恢复会话后内存里没有作品元数据，只有这个快照，拿不到 RJ 号就只能
-     * 退回按 workId 找缓存（可能落空）。详见 `TrackTreeStore`。
-     */
-    val workSourceId: String? = null,
-    val workTitle: String = "",
-    val coverUrl: String? = null,
-    val tracks: List<Track> = emptyList(),
-    val index: Int = -1,
-    val isPlaying: Boolean = false,
-    val isPrepared: Boolean = false,
-    val isBuffering: Boolean = false,
-    val durationMs: Int = 0,
-    val positionMs: Int = 0,
-    /**
-     * 已缓冲到的位置（毫秒）。0 = 尚未开始缓冲 / 未知。
-     *
-     * 由 MediaPlayer 的 OnBufferingUpdateListener 回调写入，供播放页进度条画出
-     * "已缓冲"区段：用户一眼就能区分「卡住了」和「还在加载后面」。
-     */
-    val bufferedMs: Int = 0,
-    val error: String? = null,
-    /** 睡眠定时器剩余毫秒；0 表示未启用 */
-    val sleepTimerRemainingMs: Long = 0L,
-    /**
-     * 当前播放倍速（0.5–2.0）。
-     *
-     * 放在状态里是给**系统媒体卡片**用的：`PlaybackState.setPlaybackSpeed`
-     * 靠它外推进度，报错的话锁屏进度会与声音对不上。
-     */
-    val playbackSpeed: Float = 1f
-) {
-    val currentTrack: Track? get() = tracks.getOrNull(index)
-    val trackTitle: String get() = currentTrack?.title.orEmpty()
-    val hasNext: Boolean get() = index in 0 until tracks.lastIndex
-    val hasPrev: Boolean get() = index > 0
-
-    /**
-     * 手动「下一首」是否可用。
-     *
-     * 与 [hasNext] 的区别：三种播放模式**都会绕回**（列表循环回到第一首、
-     * 随机挑一首别的），所以只要不止一首就永远可用；[hasNext] 只表示
-     * "后面还有"，仍然被系统媒体控件与队列面板用来判断方向。
-     */
-    val canSkipNext: Boolean get() = tracks.size > 1
-
-    /** 手动「上一首」是否可用，理由同 [canSkipNext] */
-    val canSkipPrev: Boolean get() = tracks.size > 1
-    val progress: Float
-        get() = if (durationMs > 0) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-    /** 缓冲进度（0f–1f）；未知时长或尚未缓冲时为 0f */
-    val bufferedProgress: Float
-        get() = if (durationMs > 0) (bufferedMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-    val isActive: Boolean get() = tracks.isNotEmpty()
-}
 
 /**
  * 播放内核（`android.media.MediaPlayer` 封装）——**音频专用**。
@@ -112,9 +50,6 @@ data class PlayerState(
  */
 object AudioController {
 
-    /** 焦点被"允许压低"（导航播报等）时的音量系数 */
-    private const val DUCK_FACTOR = 0.2f
-
     /** 睡眠定时结束时淡出的总时长 */
     private const val SLEEP_FADE_MS = 6_000L
 
@@ -126,9 +61,6 @@ object AudioController {
      */
     private const val PAUSE_FADE_MS = 400L
 
-    /** 淡出时每档的步长：100ms 一档，6 秒 = 60 档，听感上是连续下滑 */
-    private const val FADE_STEP_MS = 100L
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var player: MediaPlayer? = null
     private var ticker: Job? = null
@@ -139,30 +71,9 @@ object AudioController {
      * 只在 [AppPrefs.sleepUntilTrackEnd] 打开时会被置起（见 [setSleepTimer]）。
      */
     private var stopAfterTrack = false
-    private var gain: Float = 1.0f
-    /**
-     * 焦点被"允许压低"时的音量系数（乘在 [gain] 上）。
-     *
-     * 单独一个字段而不是直接改 [gain]：压低是**临时**的，焦点回来要还原成用户设的音量，
-     * 而用户设的音量本身要留着（否则还原时就找不回来了）。
-     */
-    private var duckFactor: Float = 1.0f
-
-    /**
-     * 淡出进行中的音量系数（乘在 [gain] 上，1 = 未淡出）。
-     *
-     * 和 [duckFactor] 分开是因为语义不同：duck 是"被别的 App 打断，等回来"，
-     * 淡出是"要睡了，别再响"。混用一个字段会让这两种场景互相还原掉。
-     */
-    private var fadeFactor: Float = 1.0f
-    private var fadeJob: Job? = null
-    /**
-     * 「按下暂停 → 音量渐弱 → 真的暂停」这条链路的 job。
-     *
-     * 不复用 [fadeJob]：那个是"定时/曲末"的淡出，走 `pauseWhenDone` 会绕回
-     * [pauseInternal] 形成递归；而这里淡完才暂停，且淡出途中按播放要能反悔。
-     */
-    private var pauseFadeJob: Job? = null
+    private val volume = PlaybackVolume(scope) { gain ->
+        player?.let { runCatching { it.setVolume(gain, gain) } }
+    }
     /**
      * 定时到点时置起：这一首放完再停，并且**在最后几秒淡出**。
      *
@@ -174,16 +85,6 @@ object AudioController {
     private val random = java.util.Random()
     /** 上次写播放快照的时间（uptimeMillis），避免每 500ms tick 都写盘 */
     private var lastPersistAt = 0L
-
-    /**
-     * 播放内核回调的**代次**。
-     *
-     * MediaPlayer 的 prepare/completion/error 回调是异步投递的：切到新作品后，
-     * 上一部的回调仍可能晚到一步。若不加代次，旧回调会把 `isPlaying` / 时长
-     * 写回新作品的状态，表现就是"声音是 A、播放栏显示 B"（或反过来）。
-     * 每次换作品 / 停播 / 重新装载都自增，回调发现代次不匹配就直接丢弃。
-     */
-    private var playbackGeneration = 0
 
     /** 应用上下文（`init` 时记下），供前台服务、音频焦点、唤醒锁使用 */
     private var appContext: Context? = null
@@ -201,43 +102,12 @@ object AudioController {
     private val _state = MutableStateFlow(PlayerState())
     val state: StateFlow<PlayerState> = _state.asStateFlow()
 
-    /**
-     * 初始化（重复调用无副作用）。
-     *
-     * ⚠️ 幂等判断必须在**最前面**：`Application.onCreate` 与 `MainActivity.onCreate`
-     * 都会调用一次（Activity 重建时还会再调）。早先这里把 `if (player != null) return`
-     * 放在缓存层与代理启动**之后**，于是第二次调用会：
-     *   - 再 `proxy.start()` 一次（重复绑定本地端口）
-     *   - 再打一条「音频缓存代理已启动」日志
-     * 网络日志里那两条一模一样的启动记录就是这么来的。
-     */
     fun init(context: Context) {
-        if (player != null) return
-        appContext = context.applicationContext
-
-        // 音频缓存的存储层与本地代理：一起初始化。
-        // 用 applicationContext 的 cacheDir —— 可以再生的数据，系统空间紧张时
-        // 允许它被清理（清掉只是下次重新缓存）。
-        cacheStore.init(context.applicationContext.cacheDir)
-        proxy.start()
-        HttpLog.request(
-            "音频缓存代理已启动：127.0.0.1:${proxy.port}  已缓存 ${cacheStore.snapshot(System.currentTimeMillis()).totalCount} 首"
-        )
-
-        player = MediaPlayer().apply {
-            setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            // 屏幕熄灭后继续出声：部分机型在锁屏几十秒后会把播放线程挂起，
-            // 表现为"锁屏听一会儿就停了"。持有 PARTIAL_WAKE_LOCK 才能稳定后台播放
-            // （权限见 AndroidManifest 的 WAKE_LOCK）。
-            runCatching {
-                setWakeMode(context.applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-            }
-        }
+        if (appContext != null) return
+        val app = context.applicationContext
+        cacheStore.init(app.cacheDir)
+        runCatching { proxy.start() }.onFailure { HttpLog.error("音频代理启动失败：${it.message}") }
+        appContext = app
     }
 
     /**
@@ -248,7 +118,6 @@ object AudioController {
     fun restoreSession() {
         if (_state.value.isActive) return
         val saved = PlaybackSessionStore.load() ?: return
-        playbackGeneration++
         _state.value = PlayerState(
             workId = saved.workId,
             workSourceId = saved.workSourceId,
@@ -326,26 +195,19 @@ object AudioController {
         }
         // 换整部作品 = 一次全新的收听意图，清掉上一轮定时留下的"等这首放完"待办
         stopAfterTrack = false
-        _state.value = PlayerState(
+        startCurrent(PlayerState(
             workId = work.id,
             workSourceId = work.sourceId,
             workTitle = work.title,
             coverUrl = coverUrl,
             tracks = tracks,
-            index = startIndex.coerceIn(0, tracks.lastIndex),
-            isBuffering = true
-        )
-        persistSession()
-        startCurrent()
+            index = startIndex.coerceIn(0, tracks.lastIndex)
+        ))
     }
 
-    /** 直接播放一首曲目（曲目列表面板点击时用） */
     fun playTrackAt(index: Int) {
         val s = _state.value
-        if (index !in s.tracks.indices) return
-        _state.value = s.copy(index = index, positionMs = 0, bufferedMs = 0, isBuffering = true, error = null)
-        persistSession()
-        startCurrent()
+        if (index in s.tracks.indices) startCurrent(s.preparingTrack(index))
     }
 
     /**
@@ -356,7 +218,7 @@ object AudioController {
      * 系统连点两次会得到相反的状态。
      */
     fun togglePlayPause() {
-        if (_state.value.isPlaying) pause() else resume()
+        if (_state.value.playbackRequested) pause() else resume()
     }
 
     /** 暂停（界面、通知、锁屏、焦点丢失都走这里） */
@@ -372,11 +234,8 @@ object AudioController {
         // 必须在这里拦：淡出期间 isPlaying 仍是 true，走到下面那句
         // `if (s.isPlaying) return` 会直接返回，然后 400ms 后照样暂停 ——
         // 用户点了播放却停下来，是最难解释的那种 bug。
-        if (pauseFadeJob?.isActive == true) {
-            pauseFadeJob?.cancel()
-            pauseFadeJob = null
-            fadeFactor = 1f
-            applyGain()
+        if (volume.fadingToPause) {
+            volume.cancelFade()
             return
         }
         if (s.isPlaying) return
@@ -384,21 +243,26 @@ object AudioController {
             // 冷启动恢复会话后还没 prepare：这就是"点播放，从上次的位置继续"
             if (s.isBuffering) return
             if (s.tracks.isNotEmpty()) {
-                _state.value = s.copy(isBuffering = true, error = null)
-                startCurrent()
+                startCurrent(s)
             }
             return
         }
         val p = player ?: return
         // 用户主动点播放 = 不想睡了：把没走完的淡出撤掉
-        cancelFade()
+        volume.cancelFade()
         ensureFocus()?.request()
         // 服务可能已被系统回收（暂停态不是前台服务），从通知/锁屏续播时要重新拉起
         appContext?.let { PlaybackService.start(it) }
-        p.start()
-        applyGain()
-        startTicker()
+        try {
+            p.start()
+        } catch (e: IllegalStateException) {
+            failPlayback("无法继续播放：${e.message}")
+            return
+        }
+        volume.apply()
         _state.value = _state.value.copy(isPlaying = true)
+        applySpeed(AppPrefs.playbackSpeed.value)
+        startTicker()
         persistSession()
     }
 
@@ -411,49 +275,19 @@ object AudioController {
     private fun pauseInternal(fromFocusLoss: Boolean, fade: Boolean = true) {
         val s = _state.value
         // 正在播 + 用户开了淡出 + 没有别的淡出在跑 → 先降音量，降完再真的停
-        if (fade && s.isPlaying && AppPrefs.pauseFadeOut.value && pauseFadeJob?.isActive != true) {
-            startPauseFade(fromFocusLoss)
+        if (fade && s.isPlaying && AppPrefs.pauseFadeOut.value && !volume.fadingToPause) {
+            volume.fadeOut(PAUSE_FADE_MS, forUserPause = true) {
+                pauseInternal(fromFocusLoss, fade = false)
+            }
             return
         }
-        pauseFadeJob?.cancel()
-        pauseFadeJob = null
-        player?.let { runCatching { if (it.isPlaying) it.pause() } }
+        if (s.isBuffering && !s.isPrepared) discardPlayer()
+        else if (s.isPlaying) player?.let { runCatching { it.pause() } }
+        volume.cancelFade()
         stopTicker()
-        if (s.isPlaying) _state.value = s.copy(isPlaying = false)
+        _state.value = s.copy(isPlaying = false, isBuffering = false)
         if (!fromFocusLoss) ensureFocus()?.abandon()
         persistSession()
-    }
-
-    /**
-     * 用 [PAUSE_FADE_MS] 把音量降到 0，然后才真正暂停。
-     *
-     * 每档只改 [fadeFactor] 再 [applyGain]，和定时淡出走同一套音量乘法，
-     * 所以"焦点被压低"时也能正确叠加（0.2 × 渐弱）。
-     */
-    private fun startPauseFade(fromFocusLoss: Boolean) {
-        pauseFadeJob = scope.launch {
-            val from = fadeFactor
-            val total = PAUSE_FADE_MS
-            var elapsed = 0L
-            while (elapsed < total) {
-                // 这一首自己先放完了（或别处已经暂停）：别再补一次暂停
-                if (!_state.value.isPlaying) {
-                    fadeFactor = 1f
-                    applyGain()
-                    pauseFadeJob = null
-                    return@launch
-                }
-                elapsed += FADE_STEP_MS
-                fadeFactor = (from * (1f - elapsed.toFloat() / total)).coerceIn(0f, 1f)
-                applyGain()
-                delay(FADE_STEP_MS)
-            }
-            // 先还原系数：pauseInternal 之后下次 resume 会 applyGain，
-            // 若留着 0 就等于"一播放就是静音"
-            fadeFactor = 1f
-            pauseFadeJob = null
-            pauseInternal(fromFocusLoss = fromFocusLoss, fade = false)
-        }
     }
 
     fun next() {
@@ -509,8 +343,7 @@ object AudioController {
     }
 
     fun setGain(value: Float) {
-        gain = value.coerceIn(0f, 2f)
-        applyGain()
+        volume.setGain(value)
     }
 
     /**
@@ -541,17 +374,20 @@ object AudioController {
      */
     private fun applySpeed(speed: Float) {
         val p = player ?: return
-        if (!_state.value.isPrepared) return
+        // 在 Paused 状态设置非零 PlaybackParams 会让 Android 自动开始播放。
+        if (!_state.value.isPlaying) return
         val v = speed.coerceIn(AppPrefs.MIN_PLAYBACK_SPEED, AppPrefs.MAX_PLAYBACK_SPEED)
-        runCatching {
+        val actualSpeed = runCatching {
             p.playbackParams = PlaybackParams().setSpeed(v).setPitch(1f)
-        }.onFailure {
+            v
+        }.getOrElse {
             // 个别解码器不支持变速：降级成原速，不要打断播放
             HttpLog.error("设置播放速度失败：${it.message}")
+            _state.value.playbackSpeed
         }
         // 报给系统媒体卡片的是"实际生效的速度"，所以放在设置成功之后写；
         // 失败时退回 1f，锁屏进度才不会按错误倍速外推。
-        _state.value = _state.value.copy(playbackSpeed = v)
+        _state.value = _state.value.copy(playbackSpeed = actualSpeed)
     }
 
     /** 在当前进度上快进 / 快退，供播放器两侧的 "+30s" "−5s" 使用 */
@@ -566,7 +402,7 @@ object AudioController {
         // 否则旧待办会掐掉刚设好的新定时。
         stopAfterTrack = false
         fadeAtTrackEnd = false
-        cancelFade()
+        volume.cancelFade()
         if (minutes <= 0) {
             _state.value = _state.value.copy(sleepTimerRemainingMs = 0L)
             return
@@ -580,7 +416,7 @@ object AudioController {
             }
             _state.value = _state.value.copy(sleepTimerRemainingMs = 0L)
             val fade = AppPrefs.sleepFadeOut.value
-            val playing = player?.isPlaying == true
+            val playing = _state.value.isPlaying
             when {
                 // ① 到点但还在放，且用户要"等这首放完"：把淡出交给这一首的最后几秒，
                 //    免得刚过点就提前静音、也免得放完时突然断掉
@@ -589,7 +425,9 @@ object AudioController {
                     fadeAtTrackEnd = fade
                 }
                 // ② 要淡出：立刻开始，淡完暂停
-                fade && playing -> startFade(SLEEP_FADE_MS, pauseWhenDone = true)
+                fade && playing -> volume.fadeOut(SLEEP_FADE_MS) {
+                    pauseInternal(fromFocusLoss = false, fade = false)
+                }
                 // ③ 不淡出：直接暂停（用户明确关掉了睡眠淡出，别自作主张再来 0.4 秒）
                 else -> pauseInternal(fromFocusLoss = false, fade = false)
             }
@@ -606,8 +444,9 @@ object AudioController {
 
     fun release() {
         stop()
-        player?.release()
-        player = null
+        proxy.stop()
+        appContext = null
+        focus = null
     }
 
     // ─────────────────────────── 内部实现 ───────────────────────────
@@ -619,227 +458,161 @@ object AudioController {
      * 装入新作品。两条路径共用这一份，避免"界面换了作品、旧声音还在"。
      */
     private fun haltPlayback() {
-        // 代号先自增：此刻起任何在途的旧回调都作废
-        playbackGeneration++
-        ticker?.cancel()
-        ticker = null
+        discardPlayer()
+        TrackCacheLedger.clear()
         sleepJob?.cancel()
         sleepJob = null
         stopAfterTrack = false
         fadeAtTrackEnd = false
-        cancelFade()
+        volume.cancelFade()
         ensureFocus()?.abandon()
-        player?.let {
-            runCatching { if (it.isPlaying) it.stop() }
-            runCatching { it.reset() }
-        }
         appContext?.let { PlaybackService.stop(it) }
     }
 
-    private fun startCurrent() {
-        val p = player ?: return
-        val s = _state.value
-        val track = s.currentTrack ?: return
-        val url = track.mediaStreamUrl
-        // 本次起播的代号与归属：回调晚到时据此判定它属于哪一部作品
-        val generation = ++playbackGeneration
-        val expectedWorkId = s.workId
-        val expectedIndex = s.index
+    private fun discardPlayer() {
+        stopTicker()
+        val old = player
+        player = null
+        old?.release()
+    }
 
-        // 换轨即清掉上一轨的淡出/压低残留，避免新的一轨以低音量起播
-        cancelFade()
+    private fun failPlayback(message: String) {
+        discardPlayer()
+        volume.cancelFade()
+        ensureFocus()?.abandon()
+        _state.value = _state.value.copy(
+            isPlaying = false, isPrepared = false, isBuffering = false, error = message
+        )
+        HttpLog.error(message)
+        persistSession()
+    }
 
-        // 已下载的文件：直接读本地路径，连本地代理都不走。
-        //
-        // 两条好处：① 断网、退号、换主机之后照样能放；② 绕开代理意味着不会
-        // 再为这一轨的每个字节做一次"缓存命中"记账 —— 已经完整躺在磁盘上了，
-        // 再记一遍只会把单曲缓存额度算成超限。
-        val localFile = runCatching { DownloadSources.localFileFor(s.workId, track.path) }.getOrNull()
-
-        // 完整缓存（.audio）直接读本地文件，不再交给 127.0.0.1 代理。
-        //
-        // 缓存完整只说明"字节已经在磁盘上"，不代表播放内核拿到的就是本地文件：
-        // 若仍 setDataSource(代理 URL)，MediaPlayer 会按 HTTP 流处理，暂停后
-        // start() 要重新建连、发 Range、重新起缓冲 —— 用户感知就是"已缓存完整，
-        // 点继续却卡很久"。本地文件源的 pause/resume 直接恢复，没有这段开销。
-        //
-        // id 必须与代理 localUrlFor() 用的一致（idFor(url)），否则命中不了；
-        // 同时校验 isFile + length>0，避免 0 字节坏文件被当成完整缓存。
-        val completeCache = if (localFile == null && !url.isNullOrBlank()) {
-            runCatching { cacheStore.completeFile(AudioCacheStore.idFor(url.orEmpty())) }
-                .getOrNull()?.takeIf { it.isFile && it.length() > 0L }
-        } else null
-
-        if (localFile == null && url.isNullOrBlank()) {
-            _state.value = s.copy(
-                isBuffering = false,
-                error = "该音轨没有可用的播放地址（可能需要登录或更换主机）"
-            )
+    private fun startCurrent(selection: PlayerState, direct: Boolean = false) {
+        val track = selection.currentTrack ?: return
+        discardPlayer()
+        volume.cancelFade()
+        _state.value = selection.copy(isPrepared = false, isPlaying = false, isBuffering = true, error = null)
+        persistSession()
+        val context = appContext
+        if (context == null) {
+            failPlayback("播放器尚未初始化")
             return
         }
-        runCatching {
-            // 先跟系统对齐：拿音频焦点（来电/别家在放时让位）+ 拉起前台服务
-            // （通知栏、锁屏、耳机与蓝牙线控都靠它）。两者失败都不影响出声本身，
-            // 所以这里不检查返回值。
+        try {
+            val url = track.mediaStreamUrl.orEmpty()
+            val source = PlaybackSource.resolve(
+                downloaded = runCatching { DownloadSources.localFileFor(selection.workId, track.path) }.getOrNull(),
+                url = url,
+                completeCache = { cacheStore.completeFile(AudioCacheStore.idFor(it)) },
+                streamingUrl = { if (direct) it else playbackUrlFor(it) }
+            )
+            if (source == null) {
+                failPlayback("该音轨没有可用的播放地址（可能需要登录或更换主机）")
+                return
+            }
             ensureFocus()?.request()
-            appContext?.let { PlaybackService.start(it) }
-
-            p.reset()
-            p.setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            // reset() 之后重新挂一次唤醒锁：万一内核在 reset 时把它丢了，症状是
-            // "锁屏后播放停住"，而这种问题只在真机后台才复现，很难回头定位。
-            appContext?.let { ctx ->
-                runCatching { p.setWakeMode(ctx, PowerManager.PARTIAL_WAKE_LOCK) }
+            PlaybackService.start(context)
+            val p = MediaPlayer()
+            player = p
+            p.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build())
+            runCatching { p.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK) }
+            TrackCacheLedger.startFor(AudioCacheStore.idFor(url.ifBlank { track.path }),
+                AppPrefs.perTrackCacheLimitMb.value.toLong() * 1024L * 1024L)
+            HttpLog.request("开始播放：${track.title}  地址=${source.description}")
+            if (source.address.startsWith("content://", ignoreCase = true)) {
+                p.setDataSource(context, Uri.parse(source.address))
+            } else {
+                p.setDataSource(source.address)
             }
-            when {
-                localFile != null -> {
-                    // 本地文件：缓存记账直接标满，界面上的"已缓存"才是诚实的
-                    TrackCacheLedger.startFor(
-                        AudioCacheStore.idFor(url.orEmpty().ifBlank { track.path }),
-                        AppPrefs.perTrackCacheLimitMb.value.toLong() * 1024L * 1024L
-                    )
-                    HttpLog.request("开始播放：${track.title}  地址=本地下载文件")
-                    p.setDataSource(localFile.absolutePath)
-                }
-
-                completeCache != null -> {
-                    // 完整缓存：直读 .audio，代理只在"还没缓存完"时才需要
-                    TrackCacheLedger.startFor(
-                        AudioCacheStore.idFor(url.orEmpty()),
-                        AppPrefs.perTrackCacheLimitMb.value.toLong() * 1024L * 1024L
-                    )
-                    HttpLog.request("开始播放：${track.title}  地址=本地完整缓存")
-                    p.setDataSource(completeCache.absolutePath)
-                }
-
-                else -> {
-                    // 记下实际交给播放内核的地址：验证"边播边缓存"是否生效，
-                    // 最直接的证据就是它究竟是 127.0.0.1 还是上游域名
-                    val playbackUrl = playbackUrlFor(url.orEmpty())
-                    // 开始新的一轨 → 新建缓存记账。
-                    //
-                    // ⚠️ 必须重置：复用上一轨的记账会让这一轨一上来就被判定
-                    // "已达单曲上限"而**完全不再缓存**（表现为第二首起缓存永远是 0）。
-                    // 这里同时重新读一次用户配置的单曲上限，所以改完设置下一首就生效。
-                    TrackCacheLedger.startFor(
-                        AudioCacheStore.idFor(url.orEmpty()),
-                        AppPrefs.perTrackCacheLimitMb.value.toLong() * 1024L * 1024L
-                    )
-                    HttpLog.request(
-                        "开始播放：${track.title}  地址=" +
-                            if (playbackUrl.contains("127.0.0.1")) "本地代理(${proxy.port})" else "直连上游"
-                    )
-                    p.setDataSource(playbackUrl)
-                }
-            }
-            p.setOnBufferingUpdateListener { _, percent ->
-                // 回调晚到时（切歌/停播）别把旧轨的缓冲值写回新作品
-                if (generation != playbackGeneration) return@setOnBufferingUpdateListener
-                val cur = _state.value
-                if (cur.workId != expectedWorkId || cur.index != expectedIndex) {
-                    return@setOnBufferingUpdateListener
-                }
-                val dur = cur.durationMs
-                val ms = if (dur > 0) {
-                    (percent.coerceIn(0, 100).toLong() * dur / 100L).toInt().coerceAtMost(dur)
-                } else {
-                    0
-                }
-                // 缓冲只能向前推进：seek / 换曲时我们已经主动把 bufferedMs 重置到目标位置，
-                // 此时若内核迟到的旧回调报告一个更小的百分比，直接忽略——
-                // 否则缓冲条会"倒退"到旧位置，看起来就像进度条自己回跳了。
-                if (ms > cur.bufferedMs) _state.value = cur.copy(bufferedMs = ms)
-            }
-            p.setOnPreparedListener { mp ->
-                // 切作品 / 停播后的迟到回调：绝不能把旧轨的时长与播放态写回新作品
-                if (generation != playbackGeneration) return@setOnPreparedListener
-                val cur = _state.value
-                if (cur.workId != expectedWorkId || cur.index != expectedIndex) {
-                    return@setOnPreparedListener
-                }
-                val duration = mp.duration.coerceAtLeast(0)
-                // 用「当前 state 的位置」而不是调用 startCurrent 时的旧值：
-                // 冷启动恢复后用户可能在 prepare 完成前先拖了进度条。
-                val start = if (duration > 0) {
-                    _state.value.positionMs.coerceAtMost(duration)
-                } else {
-                    0
-                }
-                if (start > 0) runCatching { mp.seekTo(start) }
-                _state.value = _state.value.copy(
-                    isPrepared = true,
-                    isBuffering = false,
-                    isPlaying = true,
-                    durationMs = duration,
-                    positionMs = start,
-                    bufferedMs = 0,
-                    error = null
-                )
-                applyGain()
-                // 速度是持久化设置：换曲、冷启动恢复之后都要重新套一遍
-                applySpeed(AppPrefs.playbackSpeed.value)
-                mp.start()
-                startTicker()
-                persistSession()
-            }
-            p.setOnCompletionListener {
-                if (generation != playbackGeneration) return@setOnCompletionListener
-                val cur = _state.value
-                if (cur.workId != expectedWorkId || cur.index != expectedIndex) {
-                    return@setOnCompletionListener
-                }
-                // 上一首的淡出绝不能带到下一首：先还原音量再决定去处
-                cancelFade()
-                if (stopAfterTrack) {
-                    // 定时到点后的"自然收尾"：停在这里，不续下一轨
-                    stopAfterTrack = false
-                    fadeAtTrackEnd = false
-                    finishPlayback(cur)
-                } else {
-                    val target = PlayQueuePolicy.completionIndex(
-                        mode = AppPrefs.playMode.value,
-                        index = cur.index,
-                        size = cur.tracks.size,
-                        autoNext = AppPrefs.autoNext.value,
-                        randomOffset = random.nextInt(Int.MAX_VALUE)
-                    )
-                    if (target >= 0) playTrackAt(target) else finishPlayback(cur)
-                }
-            }
-            p.setOnErrorListener { _, what, extra ->
-                if (generation != playbackGeneration) return@setOnErrorListener true
-                stopTicker()
-                // 已经不播了就别再占着音频焦点，否则别的 App 会被我们一起压着
-                ensureFocus()?.abandon()
-                _state.value = _state.value.copy(
-                    isPlaying = false,
-                    isBuffering = false,
-                    isPrepared = false,
-                    error = "播放失败（$what/$extra）：请检查网络或代理设置"
-                )
-                persistSession()
-                true
-            }
+            listen(p, source)
             p.prepareAsync()
-        }.onFailure { e ->
-            if (generation != playbackGeneration) return@onFailure
-            ensureFocus()?.abandon()
-            _state.value = s.copy(
-                isBuffering = false,
-                error = "无法打开音频流：${e.message ?: "未知错误"}"
-            )
-            persistSession()
+        } catch (e: Exception) {
+            failPlayback("无法打开音频流：${e.message ?: "未知错误"}")
         }
     }
 
-    private fun applyGain() {
-        val effective = gain * duckFactor * fadeFactor
-        player?.let { runCatching { it.setVolume(effective, effective) } }
+    private fun listen(p: MediaPlayer, source: PlaybackSource) {
+        p.setOnBufferingUpdateListener { _, percent ->
+            if (p !== player) return@setOnBufferingUpdateListener
+            val cur = _state.value
+            val dur = cur.durationMs
+            val ms = if (dur > 0) {
+                (percent.coerceIn(0, 100).toLong() * dur / 100L).toInt().coerceAtMost(dur)
+            } else {
+                0
+            }
+            // 缓冲只能向前推进：seek / 换曲时我们已经主动把 bufferedMs 重置到目标位置，
+            // 此时若内核迟到的旧回调报告一个更小的百分比，直接忽略——
+            // 否则缓冲条会"倒退"到旧位置，看起来就像进度条自己回跳了。
+            if (ms > cur.bufferedMs) _state.value = cur.copy(bufferedMs = ms)
+        }
+        p.setOnPreparedListener { mp ->
+            if (mp !== player) return@setOnPreparedListener
+            val duration = mp.duration.coerceAtLeast(0)
+            // 用「当前 state 的位置」而不是调用 startCurrent 时的旧值：
+            // 冷启动恢复后用户可能在 prepare 完成前先拖了进度条。
+            val start = if (duration > 0) {
+                _state.value.positionMs.coerceAtMost(duration)
+            } else {
+                0
+            }
+            if (start > 0) runCatching { mp.seekTo(start) }
+            volume.apply()
+            try {
+                mp.start()
+            } catch (e: IllegalStateException) {
+                failPlayback("无法开始播放：${e.message}")
+                return@setOnPreparedListener
+            }
+            _state.value = _state.value.copy(
+                isPrepared = true,
+                playbackSpeed = 1f,
+                isBuffering = false,
+                isPlaying = true,
+                durationMs = duration,
+                positionMs = start,
+                bufferedMs = 0,
+                error = null
+            )
+            // 速度是持久化设置：换曲、冷启动恢复之后都要重新套一遍
+            applySpeed(AppPrefs.playbackSpeed.value)
+            startTicker()
+            persistSession()
+        }
+        p.setOnCompletionListener {
+            if (p !== player) return@setOnCompletionListener
+            val cur = _state.value
+            // 上一首的淡出绝不能带到下一首：先还原音量再决定去处
+            volume.cancelFade()
+            if (stopAfterTrack) {
+                // 定时到点后的"自然收尾"：停在这里，不续下一轨
+                stopAfterTrack = false
+                fadeAtTrackEnd = false
+                finishPlayback(cur)
+            } else {
+                val target = PlayQueuePolicy.completionIndex(
+                    mode = AppPrefs.playMode.value,
+                    index = cur.index,
+                    size = cur.tracks.size,
+                    autoNext = AppPrefs.autoNext.value,
+                    randomOffset = random.nextInt(Int.MAX_VALUE)
+                )
+                if (target >= 0) playTrackAt(target) else finishPlayback(cur)
+            }
+        }
+        p.setOnErrorListener { _, what, extra ->
+            if (p !== player) return@setOnErrorListener true
+            if (source.proxied && extra in setOf(MediaPlayer.MEDIA_ERROR_IO, MediaPlayer.MEDIA_ERROR_TIMED_OUT)) {
+                HttpLog.error("代理播放失败（$what/$extra），直连重试当前曲目")
+                startCurrent(_state.value, direct = true)
+            } else {
+                failPlayback("播放失败（$what/$extra，${source.description}）")
+            }
+            true
+        }
     }
 
     /**
@@ -852,50 +625,10 @@ object AudioController {
     private fun maybeFadeBeforeTrackEnd(positionMs: Int, durationMs: Int) {
         if (!fadeAtTrackEnd) return
         if (durationMs <= 0) return
-        if (fadeJob?.isActive == true) return
+        if (volume.fading) return
         val remain = durationMs - positionMs
         if (remain in 1..SLEEP_FADE_MS) {
-            startFade(remain.toLong(), pauseWhenDone = false)
-        }
-    }
-
-    /**
-     * 在 [durationMs] 内把音量线性降到 0。
-     *
-     * @param pauseWhenDone true = 降完就暂停（定时到点、且不等这首放完）；
-     *   false = 只降音量，暂停交给完成回调（等这首放完时，降到底正好是曲末）。
-     */
-    private fun startFade(durationMs: Long, pauseWhenDone: Boolean) {
-        if (fadeJob?.isActive == true) return
-        fadeJob = scope.launch {
-            val total = durationMs.coerceAtLeast(FADE_STEP_MS)
-            var elapsed = 0L
-            while (elapsed < total) {
-                if (!_state.value.isPlaying) break
-                elapsed += FADE_STEP_MS
-                fadeFactor = (1f - elapsed.toFloat() / total).coerceIn(0f, 1f)
-                applyGain()
-                delay(FADE_STEP_MS)
-            }
-            if (pauseWhenDone && _state.value.isPlaying) {
-                // 先还原系数再暂停：否则下次 resume 会以 0 音量起播（等于静音）
-                fadeFactor = 1f
-                // fade = false：刚淡完的这一刻音量已经是 0，再淡一次只会白等 400ms
-                pauseInternal(fromFocusLoss = false, fade = false)
-            }
-        }
-    }
-
-    /** 取消淡出并把音量还原（切歌、重新定时、手动暂停都要走一遍） */
-    private fun cancelFade() {
-        fadeJob?.cancel()
-        fadeJob = null
-        // 暂停淡出也要撤：切歌/停止时它若还在跑，几百毫秒后会把新的一轨按停
-        pauseFadeJob?.cancel()
-        pauseFadeJob = null
-        if (fadeFactor != 1f) {
-            fadeFactor = 1f
-            applyGain()
+            volume.fadeOut(remain.toLong())
         }
     }
 
@@ -904,18 +637,6 @@ object AudioController {
         stopTicker()
         _state.value = cur.copy(isPlaying = false, positionMs = cur.durationMs)
         persistSession()
-    }
-
-    /**
-     * 焦点被"允许压低"时的音量处理。
-     *
-     * 保留这条路径是因为部分定制系统不发 `LOSS_TRANSIENT`、只发 `CAN_DUCK`；
-     * 正常情况下 [AudioFocusCoordinator] 已经用 `setWillPauseWhenDucked(true)`
-     * 把压低换成了"暂停 → 焦点回来续播"。
-     */
-    private fun setDucked(ducked: Boolean) {
-        duckFactor = if (ducked) DUCK_FACTOR else 1f
-        applyGain()
     }
 
     /** 音频焦点协调器：懒建，因为要等 `init` 拿到 Context */
@@ -928,7 +649,7 @@ object AudioController {
             audioManager = audioManager,
             onPause = { pauseInternal(fromFocusLoss = true) },
             onResume = { resume() },
-            onDuck = { setDucked(it) }
+            onDuck = volume::setDucked
         ).also { focus = it }
     }
 

@@ -30,6 +30,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 /**
@@ -534,6 +535,8 @@ object LyricsOverlay {
                         if (error is CancellationException) throw error
                         LyricsLoad.Failed(error.message ?: "字幕加载失败")
                     }
+                    coroutineContext.ensureActive()
+                    if (key != loadedKey) return@launch
                     if (load is LyricsLoad.Ready) {
                         lines = load.lines
                         untimed = load.untimed

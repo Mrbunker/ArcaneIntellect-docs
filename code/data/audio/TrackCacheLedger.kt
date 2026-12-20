@@ -44,6 +44,7 @@ package com.arcaneintellect.app.data.audio
 internal object TrackCacheLedger {
 
     private var id: String? = null
+    private var selectedByPlayer = false
     private var cap: Long = 0L
     private var spent: Long = 0L
 
@@ -58,23 +59,20 @@ internal object TrackCacheLedger {
      */
     @Synchronized
     fun startFor(trackId: String, capBytes: Long) {
+        selectedByPlayer = true
+        resetBudget(trackId, capBytes)
+    }
+
+    private fun resetBudget(trackId: String, capBytes: Long) {
         id = trackId
         cap = capBytes.coerceAtLeast(0L)
         spent = 0L
     }
 
-    /**
-     * **一次性地**把某个资源"认领"为当前曲目。
-     *
-     * 代理在处理每条 HTTP 连接时都要问一句"这是不是当前这一首"：
-     *  - 是 → 沿用已有记账（播放器可能重连开多条连接，不能每条连接都重置，
-     *    否则上限会被反复重置，等于上限失效）
-     *  - 不是（还没 startFor，或换了资源）→ 新建一份
-     */
+    /** 独立使用代理时由第一个请求初始化。换曲由控制器决定，迟到的旧请求不能抢走新曲的额度。 */
     @Synchronized
     fun claimFor(trackId: String, capBytes: Long) {
-        if (id == trackId) return
-        startFor(trackId, capBytes)
+        if (!selectedByPlayer && id != trackId) resetBudget(trackId, capBytes)
     }
 
     /** 这一首还能再缓存多少字节；已达上限返回 0 */
@@ -100,6 +98,7 @@ internal object TrackCacheLedger {
 
     @Synchronized
     fun clear() {
+        selectedByPlayer = false
         id = null
         cap = 0L
         spent = 0L

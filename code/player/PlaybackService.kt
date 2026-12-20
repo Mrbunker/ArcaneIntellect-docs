@@ -94,7 +94,7 @@ class PlaybackService : Service() {
     private val noisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
-            if (AudioController.state.value.isPlaying) AudioController.pause()
+            if (AudioController.state.value.playbackRequested) AudioController.pause()
         }
     }
 
@@ -180,7 +180,7 @@ class PlaybackService : Service() {
 
     /** 从最近任务里划掉 App 时**继续播放** —— 这是音乐类 App 的默认预期 */
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!AudioController.state.value.isPlaying) stopSelf()
+        if (!AudioController.state.value.playbackRequested) stopSelf()
     }
 
     override fun onDestroy() {
@@ -272,11 +272,11 @@ class PlaybackService : Service() {
      * 用 REMOVE 会把通知一起收走，用户就再也点不到"继续播放"了。
      */
     private fun syncForeground(state: PlayerState) {
-        if (state.isPlaying && !foreground) {
+        if (state.playbackRequested && !foreground) {
             startForeground(NOTIFICATION_ID, buildNotification(state))
             foreground = true
             lastNotificationKey = null
-        } else if (!state.isPlaying && foreground) {
+        } else if (!state.playbackRequested && foreground) {
             stopForeground(STOP_FOREGROUND_DETACH)
             foreground = false
         }
@@ -286,9 +286,9 @@ class PlaybackService : Service() {
         val key = listOf(
             state.trackTitle,
             state.workTitle,
-            state.isPlaying,
-            state.hasNext,
-            state.hasPrev,
+            state.playbackRequested,
+            state.canSkipNext,
+            state.canSkipPrev,
             notificationCover() != null,
             PrivacyPrefs.enabledNow,
             PrivacyPrefs.titleReplacedNow,
@@ -317,7 +317,7 @@ class PlaybackService : Service() {
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
-            .setOngoing(state.isPlaying)
+            .setOngoing(state.playbackRequested)
             .setLargeIcon(notificationCover())
             .addAction(
                 action(
@@ -325,13 +325,13 @@ class PlaybackService : Service() {
                     "上一首",
                     ACTION_PREV,
                     REQUEST_PREV,
-                    enabled = state.hasPrev
+                    enabled = state.canSkipPrev
                 )
             )
             .addAction(
                 action(
-                    if (state.isPlaying) R.drawable.ic_pause_fluent else R.drawable.ic_play_fluent,
-                    if (state.isPlaying) "暂停" else "播放",
+                    if (state.playbackRequested) R.drawable.ic_pause_fluent else R.drawable.ic_play_fluent,
+                    if (state.playbackRequested) "暂停" else "播放",
                     ACTION_TOGGLE,
                     REQUEST_TOGGLE
                 )
@@ -342,7 +342,7 @@ class PlaybackService : Service() {
                     "下一首",
                     ACTION_NEXT,
                     REQUEST_NEXT,
-                    enabled = state.hasNext
+                    enabled = state.canSkipNext
                 )
             )
             .setStyle(

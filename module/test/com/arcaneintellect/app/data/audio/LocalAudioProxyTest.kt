@@ -115,6 +115,15 @@ class LocalAudioProxyTest {
         } finally { seek.disconnect() }
     }
 
+    @Test fun lateRequestFromPreviousTrackCannotTakeTheNewTracksBudget() {
+        val newTrack = "next"
+        TrackCacheLedger.startFor(newTrack, 100)
+        TrackCacheLedger.record(40)
+        checkRange(0, 127)
+        assertEquals(60L, TrackCacheLedger.remainingFor(newTrack))
+        assertEquals(0L, store.cachedBytes(id))
+    }
+
     @Test fun perTrackCapCountsOnlyNewBytesAcrossRanges() {
         TrackCacheLedger.startFor(id, 100)
         checkRange(500, 559)
