@@ -11,7 +11,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -91,7 +90,12 @@ import com.arcaneintellect.app.ui.theme.ArcaneIntellectTheme
 import com.arcaneintellect.app.ui.theme.ThemeColor
 import com.arcaneintellect.app.ui.component.glassBackdropSource
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
-import kotlinx.coroutines.launch
+import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.saveable.rememberSaveable
+import com.arcaneintellect.app.ui.component.PlayerOverlayMotion
+import com.arcaneintellect.app.ui.component.playerPullDown
+import com.arcaneintellect.app.ui.component.rememberStatusBarTopDp
 
 /** 底部导航项（3 项：首页 / 收藏（含下载）/ 设置；图标为 Fluent 矢量图资源） */
 private fun bottomNavItems(hasUpdate: Boolean) = listOf(
@@ -110,21 +114,6 @@ private fun bottomNavItems(hasUpdate: Boolean) = listOf(
         badge = hasUpdate
     )
 )
-
-/**
- * 播放器展开/收起动画的**停止阈值**（进度 0..1）。
- *
- * ⚠️ 这是必须显式给的：`spring()` 默认的 `visibilityThreshold` 是 **0.01f**，
- * 而这里的进度是 0..1 的比例 —— 等价于「动画走到离终点还差 1% 就直接补到终点」。
- * 对 2400px 高的屏幕，1% = 24px，于是表现为：
- *
- *  - 展开：快贴到顶部时，最后 24px 会**瞬间跳上去**；
- *  - 收起：快收完时，底部最后一小条内容**瞬间消失**。
- *
- * 压到 0.0002（2400px 上约 0.5px）之后，收尾就是连续的，肉眼看不到跳变。
- * 其它地方若也用 0..1 的进度做 `spring`，同样要给这个参数。
- */
-private const val OVERLAY_VISIBILITY_THRESHOLD = 0.0002f
 
 class MainActivity : ComponentActivity() {
 
@@ -307,29 +296,28 @@ fun MainApp(
     // 播放器不占路由：作为覆盖层从底部滑入（点迷你栏、点详情页的音频都走这里），
     // 收起时原路滑回去，而不是 NavHost 的整页 scale/fade。
     val overlayScope = rememberCoroutineScope()
-    val overlayProgress = remember { Animatable(0f) }
-    var playerOverlayVisible by remember { mutableStateOf(false) }
-    // 作品卡进入时自增：PlayerScreen 收到后把 pager 复位到左页。
-    // 迷你播放器 / 通知进入不增，恢复上次停留的页。
+    val overlay = remember(overlayScope) { PlayerOverlayMotion(overlayScope) }
+    val playerOverlayVisible = overlay.visible
     var playerPageResetToken by remember { mutableIntStateOf(0) }
+    var returnEntryId by rememberSaveable { mutableStateOf<String?>(null) }
+    var playerDetailId by rememberSaveable { mutableStateOf<String?>(null) }
 
-    /**
-     * 「从播放器右上角进入的那个作品详情」的路由。
-     *
-     * 播放器是覆盖层、不占返回栈：从播放页点「打开作品详情」时关掉覆盖层再 navigate，
-     * 此时按返回只会 pop 回"打开播放器之前"的页面，而不是回到播放页 —— 用户会觉得返回错了。
-     * 记住这条路由，在这个详情页返回时重新展开播放器即可。
-     *
-     * 只在**当前路由恰好等于它**时生效，其它详情页 / 从别处进入的同一详情页不受影响。
-     */
-    var detailFromPlayerRoute by remember { mutableStateOf<String?>(null) }
-
-    // 一旦离开这条路由（例如从该详情又跳到别的页面），标记就失效，
-    // 避免之后在无关页面按返回时莫名弹出播放器。
-    LaunchedEffect(currentRoute) {
-        if (detailFromPlayerRoute != null && currentRoute != detailFromPlayerRoute) {
-            detailFromPlayerRoute = null
+    // 详情页的系统侧滑和页内返回都由 NavHost 弹栈。目标条目的转场结束后才重新展开播放器。
+    LaunchedEffect(navBackStackEntry, playerDetailId) {
+        val entry = navBackStackEntry ?: return@LaunchedEffect
+        if (playerDetailId == null || entry.id == playerDetailId ||
+            entry.id != navController.currentBackStackEntry?.id) return@LaunchedEffect
+        if (entry.id == returnEntryId) {
+            entry.lifecycle.currentStateFlow.first { it == Lifecycle.State.RESUMED }
+            if (entry.id == navController.currentBackStackEntry?.id && AudioController.state.value.isActive) {
+                overlay.open()
+            }
         }
+        returnEntryId = null
+        playerDetailId = null
+    }
+    LaunchedEffect(playerState.isActive) {
+        if (!playerState.isActive) overlay.close()
     }
 
     /**
@@ -344,64 +332,15 @@ fun MainApp(
      */
     var playerOverlayWarm by remember { mutableStateOf(false) }
 
-    /**
-     * 播放器是否接管返回（展开时吞掉返回用于收起自己）。
-     *
-     * 与 [playerOverlayVisible] 分开：覆盖层收起动画还在跑时，它仍然可见，
-     * 但返回处理必须**立即**交还给 NavHost —— 否则从播放页点「打开作品详情」
-     * 后进入的详情页，侧滑返回会被这个还没关掉的处理器吞掉。
-     *
-     * 用户要求删掉播放器的跟手下滑返回，改为一次性返回（见下方返回策略 ③）。
-     */
-    var playerBackHandling by remember { mutableStateOf(false) }
-
-    fun openPlayerOverlay() {
-        if (playerOverlayVisible) return
-        playerOverlayVisible = true
-        playerBackHandling = true
-        overlayScope.launch {
-            overlayProgress.snapTo(0f)
-            overlayProgress.animateTo(
-                targetValue = 1f,
-                animationSpec = spring(
-                    dampingRatio = 1f,
-                    stiffness = 320f,
-                    visibilityThreshold = OVERLAY_VISIBILITY_THRESHOLD
-                )
-            )
-        }
-    }
-
-    /** 从作品详情 / 作品卡进入播放页：复位到左页后展开。 */
     fun openPlayerFromWork() {
         playerPageResetToken++
-        openPlayerOverlay()
-    }
-
-    /** 立即交还返回处理，再播收起动画（动画期间覆盖层仍可见，但不再吃返回）。 */
-    fun closePlayerOverlay() {
-        playerBackHandling = false
-        overlayScope.launch {
-            overlayProgress.animateTo(
-                targetValue = 0f,
-                animationSpec = spring(
-                    dampingRatio = 1f,
-                    stiffness = 380f,
-                    visibilityThreshold = OVERLAY_VISIBILITY_THRESHOLD
-                )
-            )
-            playerOverlayVisible = false
-        }
+        overlay.open()
     }
 
     // 从通知 / 锁屏点进来：直接展开播放器，而不是停在首页让用户自己点迷你栏
     LaunchedEffect(openPlayerRequest) {
-        if (openPlayerRequest > 0 && playerState.isActive) openPlayerOverlay()
+        if (openPlayerRequest > 0 && playerState.isActive) overlay.open()
     }
-
-    // 注意：返回键处理放在 PlayerSlideOverlay 内部。
-    // 这里注册会早于 NavHost，返回手势会先被底层导航消费，导致播放页不关闭、
-    // 反而把播放页下面的页面 pop 掉。覆盖层在 NavHost 之后组合，才能拿到更高优先级。
 
     /**
      * 预热：首帧画完之后再挂播放器覆盖层。
@@ -535,7 +474,7 @@ fun MainApp(
                             isPlaying = playerState.isPlaying,
                             progress = playerState.progress,
                             hasNext = playerState.hasNext,
-                            onClick = { openPlayerOverlay() },
+                            onClick = { overlay.open() },
                             onToggle = { AudioController.togglePlayPause() },
                             onNext = { AudioController.next() },
                             modifier = Modifier
@@ -607,27 +546,35 @@ fun MainApp(
         // `|| playerOverlayVisible` 是兜底：万一下手很快，预热还没完成就点了，
         // 也要能正常展开（此时按老路径付一次组合成本，行为与改动前一致）。
         if (playerState.isActive && (playerOverlayWarm || playerOverlayVisible)) {
-            PlayerSlideOverlay(
-                progress = { overlayProgress.value },
-                visible = playerOverlayVisible,
-                onBack = { closePlayerOverlay() },
-                // 从播放器回到当前作品详情：收起覆盖层后导航到详情页。
-                onOpenWork = {
-                    val workId = AudioController.state.value.workId
-                    if (workId > 0) {
-                        // 记住来源：从这条详情返回时要重新展开播放器（播放器不占返回栈）。
-                        detailFromPlayerRoute = Routes.detail(workId)
-                        closePlayerOverlay()
-                        navController.navigate(detailFromPlayerRoute!!)
-                    }
-                },
-                // 从播放页字幕空态跳到 AI 设置页下载语音识别模型
-                onOpenAiSettings = {
-                    closePlayerOverlay()
-                    navController.navigate(Routes.SETTINGS_AI)
-                },
-                pageResetToken = playerPageResetToken
-            )
+            val statusBarTop = rememberStatusBarTopDp()
+            Box(Modifier.fillMaxSize().playerPullDown(
+                motion = overlay,
+                enabled = overlay.handlesBack && textViewerFile == null && playerDetailId == null,
+                statusBarTopPx = with(density) { statusBarTop.roundToPx() }
+            )) {
+                PlayerSlideOverlay(
+                    progress = { overlay.progress },
+                    visible = playerOverlayVisible,
+                    onBack = { overlay.close() },
+                    // 从播放器回到当前作品详情：收起覆盖层后导航到详情页。
+                    onOpenWork = {
+                        val workId = AudioController.state.value.workId
+                        if (workId > 0 && overlay.handlesBack) {
+                            // 记住来源：从这条详情返回时要重新展开播放器（播放器不占返回栈）。
+                            returnEntryId = navController.currentBackStackEntry?.id
+                            overlay.close()
+                            navController.navigate(Routes.detail(workId))
+                            playerDetailId = navController.currentBackStackEntry?.id
+                        }
+                    },
+                    // 从播放页字幕空态跳到 AI 设置页下载语音识别模型
+                    onOpenAiSettings = {
+                        overlay.close()
+                        navController.navigate(Routes.SETTINGS_AI)
+                    },
+                    pageResetToken = playerPageResetToken
+                )
+            }
         }
 
         // ── 文本查看器覆盖层 ──
@@ -659,59 +606,15 @@ fun MainApp(
             }
         }
 
-        // ── 全局返回策略 ──
-        //
-        // 所有返回处理集中在这里，按优先级分发。它组合在 NavHost 与覆盖层**之后**，
-        // 注册的 OnBackPressedCallback 优先级高于 NavHost 内置的处理器，因此能覆盖它。
-        // 三个场景（对应之前的三处不合理）：
-        //
-        //  1. 顶层页（首页 / 收藏 / 设置）：返回栈非空时才注册 BackHandler，
-        //     popBackStack 回上一个 tab（普通动画，不跟手）。返回栈空（首页）时
-        //     **不注册**任何处理器 —— 让 Android 14+ 系统原生预测返回接管，
-        //     保留跟手返回桌面的效果。
-        //  2. 播放器展开：一次性 BackHandler 收起播放器（用户明确要求删掉跟手下滑返回）。
-        //  3. 二级页（含从播放页打开的作品详情）：不在此注册任何处理器，
-        //     交给 NavHost 内置的预测返回，横滑跟手 pop。
-        //
-        // 注意：文本查看器的返回也在这里统一分发（优先级最高），
-        // TextViewerPage 内部不再注册自己的 BackHandler，避免两处处理器打架。
-        val atTopLevel = currentRoute in Routes.topLevel
-
-        // ① 文本查看器打开：关闭它（一次性回调，无跟手 —— 查看器是弹层，不需要拖拽）
-        BackHandler(enabled = textViewerFile != null) {
-            TextViewerState.close()
-        }
-
-        // ①b 从播放器右上角进入的作品详情：返回时先 pop 掉详情，再重新展开播放器。
-        // 播放器是覆盖层、不占返回栈，光靠 NavHost 的 pop 会回到"打开播放器之前"的页面。
-        // 仅当前路由恰好是那条详情时生效，不影响其它详情页的返回。
-        BackHandler(enabled = detailFromPlayerRoute != null &&
-            currentRoute == detailFromPlayerRoute && textViewerFile == null) {
-            detailFromPlayerRoute = null
-            navController.popBackStack()
-            openPlayerOverlay()
-        }
-
-        // ② tab 间返回（tab2 → tab1）：注册 BackHandler 覆盖 NavHost，popBackStack 走
-        // 普通横滑转场，**不跟手**（用户明确要求）。
-        // ⚠️ 首页（Routes.HOME）**不 pop**：底栏切 tab 会在栈里留下
-        // HOME → SETTINGS → HOME 这样的记录，如果首页返回也 pop，就会从首页
-        // 莫名其妙回到设置页 —— 而且首页内容区横滑时会被系统预测返回误判成
-        // 返回手势，于是"滑板块"变成了"跳到设置 tab"。
-        // 所以首页栈非空时注册一个**空操作**处理器吞掉返回；栈空时**不注册**，
-        // 让 Android 14+ 系统原生预测返回接管，保留跟手返回桌面的效果。
-        BackHandler(enabled = atTopLevel && !playerBackHandling && textViewerFile == null &&
-            (currentRoute != Routes.HOME || navController.previousBackStackEntry != null)) {
-            // 首页：吞掉返回，什么都不做（绝不 pop 到别的 top-level tab）
-            if (currentRoute != Routes.HOME && navController.previousBackStackEntry != null) {
-                navController.popBackStack()
+        // 一个回调处理浮层和顶层 Tab；普通详情页保留 NavHost 的预测返回进度。
+        val tabHandlesBack = showBottomBar && navController.previousBackStackEntry != null
+        BackHandler(enabled = textViewerFile != null || overlay.handlesBack || tabHandlesBack) {
+            when {
+                textViewerFile != null -> TextViewerState.close()
+                overlay.handlesBack -> overlay.close()
+                tabHandlesBack && currentRoute != Routes.HOME -> navController.popBackStack()
+                else -> Unit // 首页有 Tab 历史时留在首页。
             }
-        }
-
-        // ③ 播放器展开：一次性收起（用户明确要求删掉跟手下滑返回）。
-        // 下方 ④ 二级页交给 NavHost 内置预测返回横滑 pop。
-        BackHandler(enabled = playerBackHandling && textViewerFile == null) {
-            closePlayerOverlay()
         }
     }
 }

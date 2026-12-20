@@ -4,7 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
+import com.arcaneintellect.app.guardSource
 
 /**
  * 页面返回转场守卫（源码级断言）。
@@ -18,9 +18,9 @@ import java.io.File
 class PageTransitionGuardTest {
 
     private val navigation by lazy {
-        File("src/main/java/com/arcaneintellect/app/ui/navigation/AppNavigation.kt").readText()
+        guardSource("ui/navigation/AppNavigation.kt")
     }
-    private val manifest by lazy { File("src/main/AndroidManifest.xml").readText() }
+    private val manifest by lazy { guardSource("AndroidManifest.xml", appOnly = true) }
 
     private fun occurrences(source: String, needle: String): Int =
         source.windowed(needle.length).count { it == needle }

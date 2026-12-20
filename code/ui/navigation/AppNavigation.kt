@@ -192,14 +192,16 @@ fun AppNavGraph(
             )
         },
         popEnterTransition = {
+            val direction = enterDirection(targetState.destination.route, initialState.destination.route)
             slideInHorizontally(
-                initialOffsetX = { -it / PAGE_PARALLAX_DIVISOR },
+                initialOffsetX = { -direction * it / PAGE_PARALLAX_DIVISOR },
                 animationSpec = tween(PAGE_TRANSITION_MS, easing = LinearEasing)
             )
         },
         popExitTransition = {
+            val direction = enterDirection(targetState.destination.route, initialState.destination.route)
             slideOutHorizontally(
-                targetOffsetX = { it },
+                targetOffsetX = { direction * it },
                 animationSpec = tween(PAGE_TRANSITION_MS, easing = LinearEasing)
             )
         }
