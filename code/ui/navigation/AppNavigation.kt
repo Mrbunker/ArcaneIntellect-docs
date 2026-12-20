@@ -11,6 +11,8 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.navigation.NavHostController
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -163,19 +165,29 @@ fun AppNavGraph(
         navController.navigate(Routes.detail(workId))
     }
 
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    fun enterDirection(from: String?, to: String?): Int {
+        val start = Routes.topLevel.indexOf(from)
+        val end = Routes.topLevel.indexOf(to)
+        if (start < 0 || end < 0 || start == end) return 1
+        return if ((end > start) != rtl) 1 else -1
+    }
+
     NavHost(
         navController = navController,
         startDestination = Routes.HOME,
         // 统一转场：横向滑动、无透明度；返回方向线性缓动，配合预测返回手势跟手拖拽
         enterTransition = {
+            val direction = enterDirection(initialState.destination.route, targetState.destination.route)
             slideInHorizontally(
-                initialOffsetX = { it },
+                initialOffsetX = { direction * it },
                 animationSpec = tween(PAGE_TRANSITION_MS, easing = FastOutSlowInEasing)
             )
         },
         exitTransition = {
+            val direction = enterDirection(initialState.destination.route, targetState.destination.route)
             slideOutHorizontally(
-                targetOffsetX = { -it / PAGE_PARALLAX_DIVISOR },
+                targetOffsetX = { -direction * it / PAGE_PARALLAX_DIVISOR },
                 animationSpec = tween(PAGE_TRANSITION_MS, easing = FastOutSlowInEasing)
             )
         },

@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
@@ -50,6 +51,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -72,6 +74,7 @@ import com.arcaneintellect.app.data.update.UpdateChecker
 import com.arcaneintellect.app.player.AudioController
 import com.arcaneintellect.app.ui.component.BottomBarState
 import com.arcaneintellect.app.ui.component.BottomTabBar
+import com.arcaneintellect.app.ui.component.topLevelTabSwipe
 import com.arcaneintellect.app.ui.component.BottomTabItem
 import com.arcaneintellect.app.ui.component.LocalBottomBarState
 import com.arcaneintellect.app.ui.component.LocalStableNavigationBarBottom
@@ -286,7 +289,17 @@ fun MainApp(
 
     val navBackStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = navBackStackEntry?.destination?.route
-    val showBottomBar = currentRoute in Routes.topLevel
+    val tabs = remember(hasUpdate) { bottomNavItems(hasUpdate) }
+    val tabIndex = tabs.indexOfFirst { it.route == currentRoute }
+    val showBottomBar = tabIndex >= 0
+    fun selectTab(route: String) {
+        val from = navController.currentDestination?.route
+        if (from != currentRoute || from !in Routes.topLevel || route == from) return
+        navController.navigate(route) {
+            launchSingleTop = true
+            restoreState = true
+        }
+    }
     // 播放器是覆盖层，不占路由 —— 只要在播就有迷你栏（展开时被覆盖层盖住）。
     val showMiniPlayer = playerState.isActive
 
@@ -475,6 +488,19 @@ fun MainApp(
      * 手动再 enqueue 一份反而会多解码一次、多占一份缓存。
      */
 
+    val textViewerFile by TextViewerState.file.collectAsState()
+    val density = LocalDensity.current
+    val layout = LocalLayoutDirection.current
+    val systemGestures = WindowInsets.systemGestures
+    val tabSwipe = Modifier.topLevelTabSwipe(
+        currentIndex = tabIndex,
+        pageCount = tabs.size,
+        enabled = showBottomBar && !playerOverlayVisible && textViewerFile == null,
+        leftInset = systemGestures.getLeft(density, layout),
+        rightInset = systemGestures.getRight(density, layout),
+        onPageChange = { selectTab(tabs[it].route) }
+    )
+
     Box(modifier = Modifier.fillMaxSize()) {
         val navInsetModifier = LocalStableNavigationBarBottom.current?.let { stable ->
             Modifier.padding(bottom = stable)
@@ -543,28 +569,17 @@ fun MainApp(
                         )
                     ) {
                         BottomTabBar(
-                            tabs = bottomNavItems(hasUpdate),
+                            tabs = tabs,
                             currentRoute = currentRoute,
-                            onSelect = { route ->
-                                // 切 tab 时**保留返回栈**：从 tab2 手势返回要能回到 tab1。
-                                // 不再 popUpTo(startDestination) —— 那会把栈清到起点，
-                                // 导致 tab 之间无法互相返回，返回键直接退出 app。
-                                // launchSingleTop 防止重复点同一个 tab 压栈；restoreState 恢复滚动位置。
-                                navController.navigate(route) {
-                                    launchSingleTop = true
-                                    restoreState = true
-                                }
-                            }
+                            onSelect = ::selectTab,
+                            modifier = tabSwipe
                         )
                     }
                 }
             }
         ) {
             // 内容层作为 Backdrop 取样源，供悬浮底栏/迷你播放器实时取下方内容做折射
-            // ⚠️ 底栏主 Tab **不做滑动切换**（用户明确要求）：只点击切换。
-            // 三个顶级页共用一个 NavHost，整页手势会和其内部的
-            // LazyColumn / Pager / 返回预测返回抢事件，得不偿失。
-            Box(modifier = Modifier.fillMaxSize().glassBackdropSource(backdrop)) {
+            Box(modifier = Modifier.fillMaxSize().then(tabSwipe).glassBackdropSource(backdrop)) {
                 CompositionLocalProvider(LocalBottomBarState provides bottomBarState) {
                     AppNavGraph(
                         navController = navController,
@@ -623,7 +638,6 @@ fun MainApp(
         //
         // 退出动画期间状态已经变回 null，所以要多留一份 lastFile 给
         // AnimatedVisibility 播完再走。
-        val textViewerFile by TextViewerState.file.collectAsState()
         var lastTextViewerFile by remember { mutableStateOf<OpenableFile?>(null) }
         LaunchedEffect(textViewerFile) {
             if (textViewerFile != null) lastTextViewerFile = textViewerFile
