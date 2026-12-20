@@ -1,640 +1,515 @@
 package com.arcaneintellect.app.player
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
-import android.graphics.Color
-import android.graphics.PixelFormat
-import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.os.Build
-import android.provider.Settings
-import android.text.TextUtils
-import android.util.TypedValue
-import android.view.Gravity
-import android.view.MotionEvent
-import android.view.View
-import android.view.ViewConfiguration
-import android.view.WindowManager
-import android.widget.LinearLayout
-import android.widget.TextView
-import com.arcaneintellect.app.data.ai.AiLyricsStore
-import com.arcaneintellect.app.data.ai.AiLyricsTextStore
-import com.arcaneintellect.app.data.ai.AiModelSelection
-import com.arcaneintellect.app.data.ai.AiTranslateScheduler
-import com.arcaneintellect.app.data.lyrics.LyricLine
-import com.arcaneintellect.app.data.lyrics.LyricsLoad
-import com.arcaneintellect.app.data.lyrics.LyricsLoader
-import com.arcaneintellect.app.data.prefs.AppPrefs
-import kotlinx.coroutines.CancellationException
+import android.content.Intent
+import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.graphics.drawable.Icon
+import android.media.AudioManager
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.IBinder
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.core.graphics.drawable.toBitmap
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import com.arcaneintellect.app.MainActivity
+import com.arcaneintellect.app.R
+import com.arcaneintellect.app.data.prefs.PrivacyPrefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
- * 悬浮窗字幕。
+ * 把 [AudioController] 接到**系统媒体播放框架**上。
  *
- * ## 为什么是"窗口"而不是"页面里的浮层"
+ * ## 它解决什么
  *
- * 这个功能的用途是**一边用别的 App 一边看字幕**，所以它必须挂在系统窗口上
- * （`TYPE_APPLICATION_OVERLAY`），而不是画在播放页里 —— 页面里的浮层一退到
- * 后台就跟着没了。
+ * 之前播放只在 App 界面里存在：退到后台没有通知，锁屏没有卡片，耳机线控和蓝牙
+ * 上一曲/下一曲按了没反应，来电也不会让位。这里补上三件事：
  *
- * ## 为什么不用 Service
+ *  1. **MediaSession** —— 系统的"媒体会话"。锁屏、系统媒体控制中心（下拉后的
+ *     媒体卡片）、Android 13+ 的快捷设置、蓝牙与耳机线控，全部通过它和本 App 通信。
+ *  2. **前台服务** —— 带 `mediaPlayback` 类型的前台服务是"后台持续出声"的
+ *     唯一正规做法；没有它，App 一进后台就会被系统掐掉或被低内存回收。
+ *  3. **媒体通知** —— `MediaStyle` + `setMediaSession(token)`，通知上的按钮、
+ *     进度、封面都来自会话状态，而不是另写一套。
  *
- * 悬浮窗只需要一个 `WindowManager` 和一个 `applicationContext`，
- * 不需要独立 Service：真正让进程活着的是已经在跑的前台服务
- * [PlaybackService]（媒体播放）。这里只负责"当前这一行字幕是什么"，
- * 进程被杀时窗口自然消失 —— 那时也没有声音了，不需要字幕。
+ * ## 为什么是平台 API 而不是 Media3 的 MediaSessionService
  *
- * ## 外观
+ * 视频播放已经用了 Media3（见 `VideoPlayerDialog`），但它的 `media3-session`
+ * 要求把播放内核换成 ExoPlayer 才能拿到完整能力。音频内核（MediaPlayer）是本工程
+ * 最稳定的一块，为了通知去重写它，回归面远大于收益。
+ * 而 `MediaSession` / `MediaStyle` / `AudioFocusRequest` 都是 **API 26 以下就有的
+ * 平台能力**（本工程 minSdk 28），零新增依赖 —— 与工程"能不加依赖就不加"的约定一致。
  *
- * 字幕本身**不带底色**（用户明确要求去掉灰黑背景），所以文字带一层黑色阴影
- * 保证在浅色壁纸上也读得清。窗口是**固定尺寸**的：换句、换字号都不会改变
- * 窗口大小，避免它在屏幕上"跳"。
+ * ## 生命周期
  *
- * 点一下字幕区域会展开一条工具条：锁定 / 颜色 / 字号 / 透明度 / 删除。
- * 锁定后窗口不能再拖，工具条里只剩「解锁」；删除会直接关掉悬浮窗并把开关
- * 存成关闭。这些设置都存在 [AppPrefs] 里，下次打开沿用。
- *
- * ## 数据从哪来
- *
- * 直接观察 [AudioController.state]（里面已经带 `positionMs`，播放时每 500ms
- * 发一次），曲目变了就按 [LyricsLoader] 的规则取字幕（内存 → 磁盘 → 网络）。
- * 字幕列表只在这个对象里存一份，换曲目才重新取。
- *
- * ## 权限
- *
- * 需要 `SYSTEM_ALERT_WINDOW`（用户手动授予）。调用方先用 [canDraw] 判断，
- * 没授权就去系统设置页；本对象自己也会在挂窗前再检查一次，
- * 权限被撤销时 [refresh] 会顺手把窗口摘掉。
+ * 只在"有播放内容"时存在：[AudioController] 在开始播放时 [start]，停止时 [stop]。
+ * 暂停**不**销毁它（通知要留着，用户可能随时从锁屏续播），只退出前台态。
  */
-object LyricsOverlay {
+class PlaybackService : Service() {
 
-    /** 字幕区固定尺寸：宽 280dp、高 76dp（两行，最大字号也放得下） */
-    private const val BOX_WIDTH_DP = 280
-    private const val BOX_HEIGHT_DP = 76
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var session: MediaSession
+    private lateinit var notificationManager: NotificationManager
 
-    /** 可选的文字颜色（循环切换）：白、黑、暖黄、青、粉 */
-    private val TEXT_COLORS = intArrayOf(
-        Color.WHITE,
-        Color.BLACK,
-        0xFFFFD54F.toInt(),
-        0xFF80DEEA.toInt(),
-        0xFFF48FB1.toInt()
-    )
+    private var observing: Job? = null
+    private var coverJob: Job? = null
+    private var privacyJob: Job? = null
 
-    /** 可选字号（sp） */
-    private val TEXT_SIZES = intArrayOf(14, 16, 18, 21, 25)
+    /** 当前是否处于前台服务态（暂停时退出前台，但通知保留） */
+    private var foreground = false
 
-    /** 可选不透明度（0..100） */
-    private val TEXT_ALPHAS = intArrayOf(100, 85, 70, 55, 40)
+    private var coverUrl: String? = null
+    private var coverBitmap: Bitmap? = null
 
-    private var windowManager: WindowManager? = null
+    /** 防社死模式所需的模糊封面：只在 [coverBitmap] 变化后算一次，开关切换时复用 */
+    private var blurredCoverBitmap: Bitmap? = null
 
-    /** 整个窗口的根容器 */
-    private var container: LinearLayout? = null
-
-    /** 固定尺寸的字幕区 */
-    private var lyricBox: LinearLayout? = null
-
-    /** 工具条（默认隐藏，点字幕区才出现） */
-    private var panel: LinearLayout? = null
-    private var currentView: TextView? = null
-    private var subtitleView: TextView? = null
-    private var params: WindowManager.LayoutParams? = null
-    private var scope: CoroutineScope? = null
-    private var loadJob: Job? = null
-
-    /** 当前曲目的字幕（换曲目时整体替换） */
-    private var lines: List<LyricLine> = emptyList()
-    private var untimed = false
-
-    /** 正在显示的曲目键（workId + trackPath），避免重复加载 */
-    private var loadedKey: String = ""
-
-    /** 当前字幕对应的曲目信息（AI 逐行译文按 workId + trackPath 取） */
-    private var loadedWorkId: Int = 0
-    private var loadedSourceId: String? = null
-    private var loadedTrackPath: String = ""
-
-    /** 上次请求翻译窗口时的当前行（行变化时把 ±4 行入队） */
-    private var lastRequestedIndex: Int = -1
-
-    /** 字幕是否还在取（换曲目后的几百毫秒里要显示提示，不能空白） */
-    private var lyricsLoading = false
-
-    /** 上次取字幕是否失败（与"本来就没有字幕"区分开） */
-    private var lyricsFailed = false
-
-    // ── 外观 / 锁定状态（从 AppPrefs 读入，改动即刻写回） ──
-    private var locked = false
-    private var textColor = Color.WHITE
-    private var textSizeSp = 15
-    private var textAlpha = 100
-
-    /** 拖动用的临时状态 */
-    private var downX = 0f
-    private var downY = 0f
-    private var startX = 0
-    private var startY = 0
-    private var dragged = false
-
-    val isShowing: Boolean get() = container != null
-
-    /** 是否已获得「显示在其他应用上层」权限 */
-    fun canDraw(context: Context): Boolean =
-        Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(context)
+    /** 上一次真正提交给系统的元数据 / 通知特征，用来避免每 500ms 一次的无意义刷新 */
+    private var lastMetadataKey: String? = null
+    private var lastNotificationKey: String? = null
 
     /**
-     * 打开悬浮窗；已经打开时返回 true。
+     * 耳机拔出 / 蓝牙断开。
      *
-     * @return 是否成功挂上（没有权限 / 系统拒绝时返回 false）
+     * 没有它的话，插着耳机睡着时把耳机拔掉，声音会直接外放 —— 对这类内容来说
+     * 是相当糟糕的意外。系统的这条广播就是为这个场景设计的。
      */
-    fun show(context: Context): Boolean {
-        if (isShowing) return true
-        if (!canDraw(context)) return false
+    private val noisyReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+            if (AudioController.state.value.isPlaying) AudioController.pause()
+        }
+    }
 
-        val app = context.applicationContext
-        val manager = app.getSystemService(Context.WINDOW_SERVICE) as? WindowManager ?: return false
+    override fun onCreate() {
+        super.onCreate()
+        notificationManager = getSystemService(NotificationManager::class.java)
+        createChannel()
+        session = MediaSession(this, SESSION_TAG).apply {
+            // 不设 setFlags：FLAG_HANDLES_MEDIA_BUTTONS / FLAG_HANDLES_TRANSPORT_CONTROLS
+            // 从 API 26 起被系统忽略（会话一律接管媒体键与传输控制），本工程 minSdk 28，
+            // 设了只会得到一条 deprecation 警告。
+            // 锁屏 / 系统媒体卡片点一下就能回到 App（并且直接展开播放器）
+            setSessionActivity(openPlayerIntent())
+            setCallback(sessionCallback)
+            isActive = true
+        }
+        ContextCompat.registerReceiver(
+            this,
+            noisyReceiver,
+            IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
 
-        readPrefs()
+        // 必须在 onCreate 里同步调用：startForegroundService 之后 5s 内不进入前台会抛异常
+        val state = AudioController.state.value
+        startForeground(NOTIFICATION_ID, buildNotification(state))
+        foreground = true
 
-        val view = buildView(app)
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            // 不抢焦点（不挡输入法/返回键），但要能接受拖动与点击
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            // 回到上次拖到的位置：关掉再开、甚至重启后都不该跳回默认点。
-            // 没记录过时才用状态栏下方 88dp 这个初值。
-            // 夹一下范围：换分辨率/横竖屏后旧偏移可能整块跑到屏幕外。
-            val savedX = AppPrefs.overlayPosX()
-            val savedY = AppPrefs.overlayPosY()
-            val metrics = app.resources.displayMetrics
-            x = if (savedX == AppPrefs.OVERLAY_POS_UNSET) {
-                0
-            } else {
-                savedX.coerceIn(-metrics.widthPixels / 2, metrics.widthPixels / 2)
-            }
-            y = if (savedY == AppPrefs.OVERLAY_POS_UNSET) {
-                dp(app, 88)
-            } else {
-                savedY.coerceIn(0, (metrics.heightPixels - dp(app, 160)).coerceAtLeast(0))
+        observing = scope.launch {
+            AudioController.state.collect { current ->
+                if (!current.isActive) {
+                    // 播放被彻底清空（用户关闭 / 收藏夹切歌失败等）：服务没有存在意义了
+                    stopSelf()
+                    return@collect
+                }
+                ensureCover(current.coverUrl)
+                updateMetadata(current)
+                updatePlaybackState(current)
+                syncForeground(current)
+                postNotification(current)
             }
         }
 
-        val added = runCatching { manager.addView(view, lp) }.isSuccess
-        if (!added) return false
-
-        windowManager = manager
-        container = view
-        params = lp
-        attachTouch(app, view, manager, lp)
-        startObserving(app)
-        return true
-    }
-
-    /** 关闭悬浮窗；没打开时什么也不做 */
-    fun hide() {
-        scope?.cancel()
-        scope = null
-        loadJob?.cancel()
-        loadJob = null
-        val view = container
-        val manager = windowManager
-        container = null
-        windowManager = null
-        params = null
-        lyricBox = null
-        panel = null
-        currentView = null
-        subtitleView = null
-        lines = emptyList()
-        untimed = false
-        loadedKey = ""
-        lyricsLoading = false
-        lyricsFailed = false
-        if (view != null && manager != null) {
-            runCatching { manager.removeView(view) }
+        // 防社死模式的任意开关变化都要立刻反映到通知 / 锁屏 / 控制中心：
+        // 清掉上次判断的 key，再按当前状态重算一次元数据与通知。
+        privacyJob = scope.launch {
+            combine(
+                PrivacyPrefs.enabled,
+                PrivacyPrefs.blurNotificationCover,
+                PrivacyPrefs.replaceTitle,
+                PrivacyPrefs.maskTitle
+            ) { _, _, _, _ -> Unit }.collect {
+                val current = AudioController.state.value
+                if (!current.isActive) return@collect
+                lastMetadataKey = null
+                lastNotificationKey = null
+                updateMetadata(current)
+                postNotification(current)
+                if (PrivacyPrefs.notificationCoverBlurredNow) {
+                    ensureBlurredCover()
+                    val latest = AudioController.state.value
+                    if (latest.isActive) {
+                        updateMetadata(latest)
+                        postNotification(latest)
+                    }
+                }
+            }
         }
     }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_TOGGLE -> AudioController.togglePlayPause()
+            ACTION_NEXT -> AudioController.next()
+            ACTION_PREV -> AudioController.prev()
+            ACTION_STOP -> AudioController.stop()
+            else -> Unit
+        }
+        return START_NOT_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    /** 从最近任务里划掉 App 时**继续播放** —— 这是音乐类 App 的默认预期 */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!AudioController.state.value.isPlaying) stopSelf()
+    }
+
+    override fun onDestroy() {
+        observing?.cancel()
+        coverJob?.cancel()
+        privacyJob?.cancel()
+        scope.cancel()
+        runCatching { unregisterReceiver(noisyReceiver) }
+        session.isActive = false
+        session.release()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foreground = false
+        super.onDestroy()
+    }
+
+    // ─────────────────────────── 系统 → 播放器 ───────────────────────────
 
     /**
-     * 开关：打开时返回 true，关闭时返回 false。
+     * 系统媒体按键、锁屏、蓝牙、其他 App 的媒体控制器的入口。
      *
-     * 调用方负责把返回值写进 [AppPrefs.setOverlayLyrics]，
-     * 这样下次冷启动还能恢复。
+     * 注意这里**没有**重写 `onMediaButtonEvent`：`MediaSession.Callback` 的默认实现
+     * 已经把 KEYCODE_MEDIA_PLAY_PAUSE / NEXT / PREVIOUS 翻译成下面这些回调了。
      */
-    fun toggle(context: Context): Boolean =
-        if (isShowing) {
-            hide()
-            false
-        } else {
-            show(context)
-        }
+    private val sessionCallback = object : MediaSession.Callback() {
+        override fun onPlay() = AudioController.resume()
 
-    /** 冷启动/回到前台时的恢复：只有"上次开着 + 权限还在"才挂回去 */
-    fun restore(context: Context) {
-        if (isShowing || !canDraw(context)) return
-        if (!AppPrefs.overlayLyrics.value) return
-        // 冷启动时还没有在播放：不挂一个写着「暂无字幕」的空窗
-        if (!AudioController.state.value.isActive) return
-        show(context)
+        override fun onPause() = AudioController.pause()
+
+        override fun onSkipToNext() = AudioController.next()
+
+        override fun onSkipToPrevious() = AudioController.prev()
+
+        override fun onSeekTo(pos: Long) = AudioController.seekTo(pos.toInt())
+
+        override fun onStop() = AudioController.stop()
     }
 
-    // ─────────────────────────── 视图 ───────────────────────────
+    // ─────────────────────────── 播放器 → 系统 ───────────────────────────
 
-    private fun buildView(context: Context): LinearLayout {
-        val root = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            // 根容器不带底色：字幕直接浮在桌面/别的应用上
-        }
-
-        val box = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(dp(context, BOX_WIDTH_DP), dp(context, BOX_HEIGHT_DP))
-        }
-        lyricBox = box
-
-        currentView = TextView(context).apply {
-            setTextColor(Color.WHITE)
-            typeface = Typeface.DEFAULT_BOLD
-            gravity = Gravity.START
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+    private fun updatePlaybackState(state: PlayerState) {
+        val playbackState = PlaybackState.Builder()
+            .setActions(PlaybackSessionModel.actionsOf(state))
+            .setState(
+                PlaybackSessionModel.stateOf(state),
+                state.positionMs.toLong(),
+                PlaybackSessionModel.speedOf(state)
             )
-            text = "准备中…"
-        }
-        subtitleView = TextView(context).apply {
-            gravity = Gravity.START
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(context, 4), 0, 0)
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-
-        box.addView(currentView)
-        box.addView(subtitleView)
-
-        val bar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            visibility = View.GONE
-            setPadding(dp(context, 6), dp(context, 4), dp(context, 6), dp(context, 4))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(context, 14).toFloat()
-                // 工具条自己有底：没有底的话按钮在壁纸上完全看不清
-                setColor(Color.argb(0xD9, 0x18, 0x18, 0x1C))
-            }
-            layoutParams = LinearLayout.LayoutParams(
-                dp(context, BOX_WIDTH_DP),
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        panel = bar
-
-        root.addView(box)
-        root.addView(bar)
-
-        applyTextStyle(context)
-        refreshPanel(context)
-        return root
+            .apply { state.error?.let { setErrorMessage(it) } }
+            .build()
+        session.setPlaybackState(playbackState)
     }
 
-    /** 把颜色/字号/透明度套到两个 TextView 上（带阴影，无底色也能读） */
-    private fun applyTextStyle(context: Context) {
-        val alpha = (textAlpha / 100f * 255f).toInt().coerceIn(0, 255)
-        val shadowRadius = dp(context, 6).toFloat()
-
-        currentView?.apply {
-            setTextColor(withAlpha(textColor, alpha))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp.toFloat())
-            setShadowLayer(shadowRadius, 0f, 0f, Color.argb(0x99, 0, 0, 0))
+    private fun updateMetadata(state: PlayerState) {
+        // 防社死模式：总开关 + 「替换标题」同时打开时，通知 / 锁屏 / 控制中心
+        // 拿到的元数据全部换成占位文案，媒体会话里不留真实作品名与曲目名。
+        val masked = PrivacyPrefs.titleReplacedNow
+        val key = buildString {
+            append(state.trackTitle).append('|')
+                .append(state.workTitle).append('|')
+                .append(state.durationMs).append('|')
+                .append(state.coverUrl).append('|')
+                .append(masked).append('|')
+                .append(if (masked) PrivacyPrefs.effectiveMaskTitle else "").append('|')
+                .append(PrivacyPrefs.notificationCoverBlurredNow).append('|')
+                .append(notificationCover() != null)
         }
-        subtitleView?.apply {
-            setTextColor(withAlpha(textColor, (alpha * 0.72f).toInt().coerceIn(0, 255)))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, (textSizeSp - 3).coerceAtLeast(10).toFloat())
-            setShadowLayer(shadowRadius, 0f, 0f, Color.argb(0x99, 0, 0, 0))
-        }
+        if (key == lastMetadataKey) return
+        lastMetadataKey = key
+        val builder = MediaMetadata.Builder()
+            .putString(
+                MediaMetadata.METADATA_KEY_TITLE,
+                if (masked) PrivacyPrefs.effectiveMaskTitle
+                else state.trackTitle.ifBlank { state.workTitle }
+            )
+            .putString(
+                MediaMetadata.METADATA_KEY_ARTIST,
+                if (masked) "ArcaneIntellect" else state.workTitle
+            )
+            .putString(MediaMetadata.METADATA_KEY_ALBUM, "ArcaneIntellect")
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, state.durationMs.toLong())
+        notificationCover()?.let { builder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) }
+        session.setMetadata(builder.build())
     }
 
     /**
-     * 重建工具条按钮。
+     * 前台态跟随播放态。
      *
-     * 锁定后只剩「解锁」——锁定的目的就是防误触，再摆一排按钮等于没锁；
-     * 但仍要能点开窗口把它解掉，所以窗口本身不停止接收点击。
+     * 暂停时用 `STOP_FOREGROUND_DETACH` 而不是 `REMOVE`：退出前台，但**保留通知**。
+     * 用 REMOVE 会把通知一起收走，用户就再也点不到"继续播放"了。
      */
-    private fun refreshPanel(context: Context) {
-        val bar = panel ?: return
-        bar.removeAllViews()
+    private fun syncForeground(state: PlayerState) {
+        if (state.isPlaying && !foreground) {
+            startForeground(NOTIFICATION_ID, buildNotification(state))
+            foreground = true
+            lastNotificationKey = null
+        } else if (!state.isPlaying && foreground) {
+            stopForeground(STOP_FOREGROUND_DETACH)
+            foreground = false
+        }
+    }
 
-        if (locked) {
-            bar.addView(panelButton(context, "解锁") { setLocked(context, false) })
+    private fun postNotification(state: PlayerState) {
+        val key = listOf(
+            state.trackTitle,
+            state.workTitle,
+            state.isPlaying,
+            state.hasNext,
+            state.hasPrev,
+            notificationCover() != null,
+            PrivacyPrefs.enabledNow,
+            PrivacyPrefs.titleReplacedNow,
+            PrivacyPrefs.notificationCoverBlurredNow,
+            if (PrivacyPrefs.titleReplacedNow) PrivacyPrefs.effectiveMaskTitle else ""
+        ).joinToString("|")
+        if (key == lastNotificationKey) return
+        lastNotificationKey = key
+        notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+    }
+
+    private fun buildNotification(state: PlayerState): Notification {
+        val masked = PrivacyPrefs.titleReplacedNow
+        val title = if (masked) {
+            PrivacyPrefs.effectiveMaskTitle
         } else {
-            bar.addView(panelButton(context, "锁定") { setLocked(context, true) })
-            bar.addView(panelButton(context, "颜色") { cycleColor(context) })
-            bar.addView(panelButton(context, "字号") { cycleSize(context) })
-            bar.addView(panelButton(context, "透明度") { cycleAlpha(context) })
-            bar.addView(panelButton(context, "删除") {
-                AppPrefs.setOverlayLyrics(false)
-                hide()
-            })
+            state.trackTitle.ifBlank { state.workTitle }.ifBlank { "ArcaneIntellect" }
         }
-    }
-
-    private fun panelButton(context: Context, label: String, onClick: () -> Unit): TextView =
-        TextView(context).apply {
-            text = label
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            gravity = Gravity.CENTER
-            setPadding(dp(context, 6), dp(context, 6), dp(context, 6), dp(context, 6))
-            isClickable = true
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener { onClick() }
-        }
-
-    // ─────────────────────────── 交互 ───────────────────────────
-
-    /**
-     * 拖动手势 + 点击展开工具条。
-     *
-     * 判定用系统 touch slop：移动超过阈值算拖动（`dragged = true`），
-     * 抬起时没拖动过才算"点击"。这样拖窗口时不会顺手把工具条展开。
-     */
-    private fun attachTouch(
-        context: Context,
-        view: View,
-        manager: WindowManager,
-        lp: WindowManager.LayoutParams
-    ) {
-        val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-        view.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = event.rawX
-                    downY = event.rawY
-                    startX = lp.x
-                    startY = lp.y
-                    dragged = false
-                    // 消费 DOWN：窗口自己的手势流才算稳定，
-                    // 否则系统可能把 MOVE/UP 交给别处，拖动会断断续续
-                    true
-                }
-
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downX
-                    val dy = event.rawY - downY
-                    if (!locked &&
-                        (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)
-                    ) {
-                        dragged = true
-                        lp.x = startX + dx.toInt()
-                        lp.y = startY + dy.toInt()
-                        runCatching { manager.updateViewLayout(view, lp) }
-                    }
-                    true
-                }
-
-                MotionEvent.ACTION_UP -> {
-                    if (dragged) {
-                        // 松手才落盘：拖动过程中每帧写一次 SharedPreferences 太浪费
-                        AppPrefs.setOverlayPos(lp.x, lp.y)
-                        dragged = false
-                    } else {
-                        togglePanel()
-                    }
-                    true
-                }
-
-                MotionEvent.ACTION_CANCEL -> {
-                    dragged = false
-                    true
-                }
-
-                else -> false
-            }
-        }
-    }
-
-    private fun togglePanel() {
-        val bar = panel ?: return
-        bar.visibility = if (bar.visibility == View.VISIBLE) View.GONE else View.VISIBLE
-    }
-
-    private fun setLocked(context: Context, value: Boolean) {
-        locked = value
-        AppPrefs.setOverlayLocked(value)
-        refreshPanel(context)
-    }
-
-    private fun cycleColor(context: Context) {
-        val index = TEXT_COLORS.indexOf(textColor).let { if (it < 0) 0 else it }
-        textColor = TEXT_COLORS[(index + 1) % TEXT_COLORS.size]
-        AppPrefs.setOverlayTextColor(textColor)
-        applyTextStyle(context)
-    }
-
-    private fun cycleSize(context: Context) {
-        val index = TEXT_SIZES.indexOf(textSizeSp).let { if (it < 0) 0 else it }
-        textSizeSp = TEXT_SIZES[(index + 1) % TEXT_SIZES.size]
-        AppPrefs.setOverlayTextSize(textSizeSp)
-        applyTextStyle(context)
-    }
-
-    private fun cycleAlpha(context: Context) {
-        val index = TEXT_ALPHAS.indexOf(textAlpha).let { if (it < 0) 0 else it }
-        textAlpha = TEXT_ALPHAS[(index + 1) % TEXT_ALPHAS.size]
-        AppPrefs.setOverlayTextAlpha(textAlpha)
-        applyTextStyle(context)
-    }
-
-    private fun readPrefs() {
-        locked = AppPrefs.overlayLocked()
-        textColor = AppPrefs.overlayTextColor()
-        textSizeSp = AppPrefs.overlayTextSize()
-        textAlpha = AppPrefs.overlayTextAlpha()
-    }
-
-    // ─────────────────────────── 数据 ───────────────────────────
-
-    private fun startObserving(context: Context) {
-        val s = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        scope = s
-        s.launch {
-            AudioController.state.collect { state ->
-                onPlayerState(context, state)
-            }
-        }
-        // AI 识别出新字幕：当前曲目还没有字幕时重新加载一次
-        s.launch {
-            AiLyricsStore.revision.collect {
-                val state = AudioController.state.value
-                if (state.currentTrack != null && lines.isEmpty()) {
-                    loadedKey = ""
-                    onPlayerState(context, state)
-                }
-            }
-        }
-        // 逐行译文到达：重绘当前行
-        s.launch {
-            AiLyricsTextStore.revision.collect {
-                refresh(AudioController.state.value)
-            }
-        }
-    }
-
-    private fun onPlayerState(context: Context, state: PlayerState) {
-        // 权限被用户撤掉时窗口会被系统清掉，这里主动收尾并把开关关掉
-        if (!canDraw(context)) {
-            AppPrefs.setOverlayLyrics(false)
-            hide()
-            return
-        }
-        val track = state.currentTrack
-        val key = if (track == null) "" else "${state.workId}|${track.path}"
-        if (key != loadedKey) {
-            loadedKey = key
-            loadJob?.cancel()
-            lines = emptyList()
-            untimed = false
-            loadedWorkId = state.workId
-            loadedSourceId = state.workSourceId
-            loadedTrackPath = track?.path.orEmpty()
-            lastRequestedIndex = -1
-            // 换曲目时先立起"加载中"，否则取字幕的几百毫秒里窗口是空白
-            lyricsLoading = track != null
-            lyricsFailed = false
-            if (track != null) {
-                val ctx = context
-                loadJob = scope?.launch {
-                    val load = runCatching {
-                        LyricsLoader.cached(state.workId, track.path)
-                            ?: LyricsLoader.load(
-                                workId = state.workId,
-                                sourceId = state.workSourceId,
-                                trackPath = track.path,
-                                trackTitle = track.title
-                            )
-                    }.getOrElse { error ->
-                        if (error is CancellationException) throw error
-                        LyricsLoad.Failed(error.message ?: "字幕加载失败")
-                    }
-                    if (load is LyricsLoad.Ready) {
-                        lines = load.lines
-                        untimed = load.untimed
-                        lastRequestedIndex = -1
-                    }
-                    lyricsLoading = false
-                    lyricsFailed = load is LyricsLoad.Failed
-                    applyTextStyle(ctx)
-                    refresh(AudioController.state.value)
-                }
-            }
-        }
-        refresh(state)
-    }
-
-    /** 按播放位置把"当前行 / 下一行"写进两个 TextView */
-    private fun refresh(state: PlayerState) {
-        val root = container ?: return
-        val current = currentView ?: return
-        val subtitle = subtitleView ?: return
-
-        // 没有任何曲目时才整个藏起来；有曲目但暂停时保持可见 ——
-        // 这时正是用户盯着"这句唱到哪"的时候，藏掉反而像坏了。
-        if (state.currentTrack == null) {
-            root.visibility = View.GONE
-            return
-        }
-        root.visibility = View.VISIBLE
-
-        if (lyricsLoading) {
-            current.text = "字幕加载中…"
-            subtitle.visibility = View.GONE
-            return
-        }
-        if (lines.isEmpty()) {
-            // 没有字幕也要有明确的提示：以前这里是一片空白，
-            // 让人分不清是"这首歌没字幕"还是"悬浮窗坏了"
-            current.text = if (lyricsFailed) "字幕加载失败" else "本作品没有字幕"
-            subtitle.visibility = View.GONE
-            return
-        }
-
-        val index = if (untimed) {
-            0
-        } else {
-            lines.indexOfLast { it.startMs <= state.positionMs }.coerceAtLeast(0)
-        }
-        val line = lines.getOrNull(index)
-        current.text = line?.original?.ifBlank { "♪" } ?: "♪"
-
-        // 当前行变化时把 ±4 行送去翻译（文件自带译文的行会被调度器跳过）
-        if (index != lastRequestedIndex && !untimed && loadedWorkId > 0 && loadedTrackPath.isNotBlank()) {
-            lastRequestedIndex = index
-            if (AiModelSelection.canAutoTranslateLyrics()) {
-                val from = (index - 4).coerceAtLeast(0)
-                val to = (index + 4).coerceAtMost(lines.lastIndex)
-                runCatching {
-                    AiTranslateScheduler.requestLyricsLines(
-                        workId = loadedWorkId,
-                        sourceId = loadedSourceId,
-                        trackPath = loadedTrackPath,
-                        lines = lines,
-                        indices = (from..to).toList(),
-                        priority = AiTranslateScheduler.Priority.INTERACTIVE
-                    )
-                }
-            }
-        }
-
-        // 副行优先显示译文（同一时刻的另一种语言）：文件/ASR 写入的译文优先，
-        // 其次是 AI 逐行译文；都没有就显示下一句，这样两行信息量最大。
-        val aiTranslation = if (!line?.translation.isNullOrBlank() || line == null) {
-            null
-        } else {
-            runCatching {
-                AiLyricsTextStore.get(
-                    sourceId = loadedSourceId,
-                    workId = loadedWorkId,
-                    trackPath = loadedTrackPath,
-                    index = index,
-                    original = line.original
+        val contentText = if (masked) "ArcaneIntellect" else state.workTitle
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_headphones_fluent)
+            .setContentTitle(title)
+            .setContentText(contentText)
+            .setContentIntent(openPlayerIntent())
+            .setDeleteIntent(serviceIntent(ACTION_STOP, REQUEST_STOP))
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setOngoing(state.isPlaying)
+            .setLargeIcon(notificationCover())
+            .addAction(
+                action(
+                    R.drawable.ic_skip_previous_fluent,
+                    "上一首",
+                    ACTION_PREV,
+                    REQUEST_PREV,
+                    enabled = state.hasPrev
                 )
-            }.getOrNull()
+            )
+            .addAction(
+                action(
+                    if (state.isPlaying) R.drawable.ic_pause_fluent else R.drawable.ic_play_fluent,
+                    if (state.isPlaying) "暂停" else "播放",
+                    ACTION_TOGGLE,
+                    REQUEST_TOGGLE
+                )
+            )
+            .addAction(
+                action(
+                    R.drawable.ic_skip_next_fluent,
+                    "下一首",
+                    ACTION_NEXT,
+                    REQUEST_NEXT,
+                    enabled = state.hasNext
+                )
+            )
+            .setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(session.sessionToken)
+                    // 收起状态下只放三个按钮（0=上一首 1=播放/暂停 2=下一首）
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
+        return builder.build()
+    }
+
+    private fun action(
+        iconRes: Int,
+        title: String,
+        action: String,
+        requestCode: Int,
+        enabled: Boolean = true
+    ): Notification.Action {
+        val pending = serviceIntent(action, requestCode)
+        // 做不到的操作给一个"空"的 PendingIntent：系统会把它画成不可用
+        val target = if (enabled) pending else null
+        return Notification.Action.Builder(
+            Icon.createWithResource(this, iconRes),
+            title,
+            target
+        ).build()
+    }
+
+    private fun serviceIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, PlaybackService::class.java).setAction(action)
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    private fun openPlayerIntent(): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(MainActivity.EXTRA_OPEN_PLAYER, true)
         }
-        val sub = when {
-            !line?.translation.isNullOrBlank() -> line?.translation.orEmpty()
-            !aiTranslation.isNullOrBlank() -> aiTranslation
-            untimed -> ""
-            else -> lines.getOrNull(index + 1)?.original.orEmpty()
-        }
-        if (sub.isBlank()) {
-            subtitle.visibility = View.GONE
-        } else {
-            subtitle.text = sub
-            subtitle.visibility = View.VISIBLE
+        return PendingIntent.getActivity(
+            this,
+            REQUEST_OPEN,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    // ─────────────────────────── 封面 ───────────────────────────
+
+    /**
+     * 封面只在真的换了作品时才重新取。
+     *
+     * 走 Coil 的 imageLoader 而不是自己开连接：播放器界面本来就通过 Coil 加载同一张图，
+     * 内存缓存能直接命中，等于"顺手拿一份"，不多一次网络。
+     */
+    private fun ensureCover(url: String?) {
+        if (url == coverUrl) return
+        coverUrl = url
+        coverBitmap = null
+        blurredCoverBitmap = null
+        lastMetadataKey = null
+        lastNotificationKey = null
+        coverJob?.cancel()
+        if (url.isNullOrBlank()) return
+        coverJob = scope.launch {
+            val bitmap = loadCover(url)
+            if (bitmap == null || coverUrl != url) return@launch
+            coverBitmap = bitmap
+            // 如果「模糊通知封面」是开着的，就在 IO 线程顺手把模糊版也备好；
+            // 关着则等用户真的打开时再算（见 ensureBlurredCover）。
+            if (PrivacyPrefs.notificationCoverBlurredNow) ensureBlurredCover()
+            val current = AudioController.state.value
+            updateMetadata(current)
+            postNotification(current)
         }
     }
 
-    private fun withAlpha(color: Int, alpha: Int): Int =
-        Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
+    /**
+     * 按需生成模糊封面（幂等，挂起直到可用）。
+     *
+     * 放在 IO 线程跑：小图虽快，但通知刷新路径在 Main 上，没必要卡主线程。
+     * 已经算过就直接复用，拖开关时不会每次都重新模糊一遍。
+     */
+    private suspend fun ensureBlurredCover() {
+        if (blurredCoverBitmap != null) return
+        val source = coverBitmap ?: return
+        val blurred = withContext(Dispatchers.IO) { CoverBlur.blur(source) }
+        // 模糊期间用户切了歌：旧图作废，不能把上一首的模糊封面挂到新歌上
+        if (coverBitmap === source) blurredCoverBitmap = blurred
+    }
 
-    private fun dp(context: Context, value: Int): Int =
-        (value * context.resources.displayMetrics.density).toInt()
+    /** 通知 / 媒体会话此刻应该展示的封面：隐私模式要求模糊时用模糊版 */
+    private fun notificationCover(): Bitmap? =
+        if (PrivacyPrefs.notificationCoverBlurredNow) {
+            // 模糊版还没算好时宁可不显示封面，也不能先把清晰版露出去一瞬
+            blurredCoverBitmap
+        } else {
+            coverBitmap
+        }
+
+    private suspend fun loadCover(url: String): Bitmap? = withContext(Dispatchers.IO) {
+        runCatching {
+            val request = ImageRequest.Builder(this@PlaybackService)
+                .data(url)
+                // 通知上的大图标最大也就百来像素，没必要解整张封面
+                .size(COVER_PX)
+                .allowHardware(false)
+                .build()
+            val result = imageLoader.execute(request)
+            (result as? SuccessResult)?.drawable?.toBitmap()
+        }.getOrNull()
+    }
+
+    private fun createChannel() {
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "播放控制",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "播放器通知：当前曲目、上一首/播放/下一首"
+            setShowBadge(false)
+            enableVibration(false)
+            setSound(null, null)
+        }
+        notificationManager.createNotificationChannel(channel)
+    }
+
+    companion object {
+        private const val TAG = "ArcaneIntellectPlayback"
+        private const val SESSION_TAG = "ArcaneIntellect"
+        private const val CHANNEL_ID = "playback"
+        private const val NOTIFICATION_ID = 1001
+        private const val COVER_PX = 256
+
+        private const val ACTION_TOGGLE = "com.arcaneintellect.app.action.TOGGLE"
+        private const val ACTION_NEXT = "com.arcaneintellect.app.action.NEXT"
+        private const val ACTION_PREV = "com.arcaneintellect.app.action.PREV"
+        private const val ACTION_STOP = "com.arcaneintellect.app.action.STOP"
+
+        private const val REQUEST_OPEN = 10
+        private const val REQUEST_TOGGLE = 11
+        private const val REQUEST_NEXT = 12
+        private const val REQUEST_PREV = 13
+        private const val REQUEST_STOP = 14
+
+        /** 开始播放时拉起服务（已在运行就是一次普通的 `onStartCommand`） */
+        fun start(context: Context) {
+            if (!AudioController.state.value.isActive) return
+            runCatching {
+                ContextCompat.startForegroundService(
+                    context,
+                    Intent(context, PlaybackService::class.java)
+                )
+            }.onFailure {
+                // 后台被限制等情况下会拒绝启动前台服务：播放本身不受影响，只是没有通知
+                Log.w(TAG, "无法启动播放服务：${it.message}")
+            }
+        }
+
+        /** 播放被彻底清空时收起服务与通知 */
+        fun stop(context: Context) {
+            runCatching { context.stopService(Intent(context, PlaybackService::class.java)) }
+        }
+    }
 }
