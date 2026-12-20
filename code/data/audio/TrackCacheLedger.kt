@@ -81,6 +81,9 @@ internal object TrackCacheLedger {
     @Synchronized
     fun remaining(): Long = (cap - spent).coerceAtLeast(0L)
 
+    @Synchronized
+    fun remainingFor(trackId: String): Long = if (trackId == id) remaining() else 0L
+
     /** 记下已写入的字节数 */
     @Synchronized
     fun record(written: Long) {

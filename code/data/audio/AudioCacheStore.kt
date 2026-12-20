@@ -3,8 +3,11 @@ package com.arcaneintellect.app.data.audio
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
+import java.util.TreeMap
 
 /**
  * 音频流缓存的**文件与元数据管理**。
@@ -14,6 +17,7 @@ import java.security.MessageDigest
  * ```
  * <root>/audio_cache/
  *   <id>.part      正在追加的缓存（永远是从头开始的一段**连续前缀**）
+ *   <id>.<offset>.span  跳播后留下的连续区间，文件名记录绝对起点
  *   <id>.audio     已完整的缓存（字节数与上游总长精确相等后改名而来）
  *   index.json     元数据：上游 URL / 总长 / 最后访问时间
  * ```
@@ -43,12 +47,20 @@ class AudioCacheStore {
     /** 元数据：资源 id → 条目。内存里保存一份，避免每次读 JSON */
     private val meta = LinkedHashMap<String, Meta>()
 
+    private val spans = mutableMapOf<String, TreeMap<Long, File>>()
+
     @Synchronized
     fun init(rootDir: File) {
         if (root != null && root?.absolutePath == rootDir.absolutePath) return
         val dir = File(rootDir, DIR).apply { if (!exists()) mkdirs() }
         root = dir
         loadMeta(dir)
+        spans.clear()
+        dir.listFiles().orEmpty().filter { it.extension == "span" }.forEach { file ->
+            val base = file.nameWithoutExtension
+            val start = base.substringAfterLast('.').toLongOrNull() ?: return@forEach
+            if (start > 0 && file.length() > 0) spans.getOrPut(base.substringBeforeLast('.')) { TreeMap() }[start] = file
+        }
     }
 
     /** 是否已初始化（未初始化时所有操作都安全地返回"没有缓存"） */
@@ -83,6 +95,83 @@ class AudioCacheStore {
     fun partFile(id: String): File? = dir()?.let { File(it, "$id.part") }
 
     fun lastAccessedAt(id: String): Long = synchronized(this) { meta[id]?.lastAccessedMs ?: 0L }
+
+    @Synchronized
+    fun knownTotal(id: String): Long = meta[id]?.totalBytes ?: 0L
+
+    /** Open under the store lock so promotion or eviction cannot change the file being read. */
+    data class CachedSlice(val input: FileInputStream, val length: Long)
+
+    @Synchronized
+    fun openSlice(id: String, position: Long, total: Long): CachedSlice? {
+        val known = knownTotal(id)
+        if (known > 0 && known != total) throw java.io.IOException("Audio length changed")
+        val prefix = completeFile(id)?.takeIf { it.isFile } ?: partFile(id)
+        val span = spans[id]?.floorEntry(position)
+        val (file, offset) = when {
+            prefix != null && position < prefix.length() -> prefix to position
+            span != null && position - span.key < span.value.length() -> span.value to position - span.key
+            else -> return null
+        }
+        val input = FileInputStream(file)
+        input.channel.position(offset)
+        return CachedSlice(input, file.length() - offset)
+    }
+
+    @Synchronized
+    fun nextSpan(id: String, position: Long): Long? = spans[id]?.higherKey(position)
+
+    @Synchronized
+    fun observeTotal(id: String, total: Long) {
+        if (total <= 0 || total == knownTotal(id)) return
+        if (knownTotal(id) > 0 || cachedBytes(id) > total) delete(id)
+        touch(id, "", total, System.currentTimeMillis())
+    }
+
+    /** Absolute positions make overlapping requests idempotent. The prefix never contains holes. */
+    @Synchronized
+    fun cacheChunk(id: String, position: Long, bytes: ByteArray, count: Int, total: Long, budget: Long): Long {
+        val dir = dir() ?: return 0
+        if (total <= 0 || knownTotal(id) != total || isComplete(id) || budget <= 0) return 0
+        val prefix = File(dir, "$id.part")
+        val ranges = spans.getOrPut(id) { TreeMap() }
+        var cursor = position
+        require(position >= 0 && count in 0..bytes.size && position <= total - count)
+        val end = position + count
+        var written = 0L
+        while (cursor < end && written < budget) {
+            val prefixEnd = prefix.length()
+            val previous = ranges.floorEntry(cursor)
+            val spanEnd = previous?.let { it.key + it.value.length() } ?: 0L
+            val coveredEnd = maxOf(prefixEnd, spanEnd)
+            if (cursor < coveredEnd) {
+                cursor = coveredEnd
+                continue
+            }
+            val file = when {
+                cursor == prefixEnd -> prefix
+                previous != null && cursor == spanEnd -> previous.value
+                else -> File(dir, "$id.$cursor.span").also { ranges[cursor] = it }
+            }
+            val limit = minOf(end, ranges.higherKey(cursor) ?: end)
+            val n = minOf(limit - cursor, budget - written).toInt()
+            FileOutputStream(file, true).use { it.write(bytes, (cursor - position).toInt(), n) }
+            cursor += n
+            written += n
+        }
+        // Joining only adjacent/overlapping ranges is safe even after a crash during the copy.
+        while (ranges.isNotEmpty() && ranges.firstKey() <= prefix.length()) {
+            val (start, file) = ranges.firstEntry()
+            file.inputStream().use { input ->
+                input.channel.position(prefix.length() - start)
+                FileOutputStream(prefix, true).use { input.copyTo(it) }
+            }
+            if (!file.delete()) break
+            ranges.remove(start)
+        }
+        if (prefix.length() == total) finalizeIfComplete(id, total, System.currentTimeMillis())
+        return written
+    }
 
     // ─────────────────────────── 写入 ───────────────────────────
 
@@ -176,7 +265,7 @@ class AudioCacheStore {
     fun delete(id: String): Long {
         val d = dir() ?: return 0L
         var freed = 0L
-        listOf(File(d, "$id.audio"), File(d, "$id.part")).forEach {
+        (listOf(File(d, "$id.audio"), File(d, "$id.part")) + spans.remove(id)?.values.orEmpty()).forEach {
             if (it.exists()) {
                 freed += it.length()
                 it.delete()
@@ -197,39 +286,7 @@ class AudioCacheStore {
      */
     @Synchronized
     fun snapshot(nowMs: Long): AudioCacheStatus {
-        val d = dir() ?: return AudioCacheStatus()
-        val files = d.listFiles().orEmpty()
-
-        val entries = files.mapNotNull { f ->
-            val name = f.name
-            when {
-                name.endsWith(".audio") -> {
-                    val id = name.removeSuffix(".audio")
-                    AudioCacheEntry(
-                        id = id,
-                        cachedBytes = f.length(),
-                        totalBytes = meta[id]?.totalBytes ?: f.length(),
-                        complete = true,
-                        lastModifiedMs = f.lastModified(),
-                        lastAccessedMs = meta[id]?.lastAccessedMs ?: f.lastModified()
-                    )
-                }
-
-                name.endsWith(".part") -> {
-                    val id = name.removeSuffix(".part")
-                    AudioCacheEntry(
-                        id = id,
-                        cachedBytes = f.length(),
-                        totalBytes = meta[id]?.totalBytes ?: 0L,
-                        complete = false,
-                        lastModifiedMs = f.lastModified(),
-                        lastAccessedMs = meta[id]?.lastAccessedMs ?: f.lastModified()
-                    )
-                }
-
-                else -> null
-            }
-        }
+        val entries = entriesForPolicy()
 
         val used = entries.sumOf { it.cachedBytes }
         val completeCount = entries.count { it.complete }
@@ -252,7 +309,7 @@ class AudioCacheStore {
     fun cleanupPlan(limitBytes: Long, nowMs: Long): CacheCleanupPlan {
         val status = snapshot(nowMs)
         return AudioCachePolicy.plan(
-            entries = entriesForPolicy(nowMs),
+            entries = entriesForPolicy(),
             limitBytes = limitBytes,
             nowMs = nowMs,
             usedBytes = status.usedBytes
@@ -278,36 +335,20 @@ class AudioCacheStore {
                 it.delete()
             }
         }
+        spans.clear()
         meta.clear()
         saveMeta(d)
         return freed
     }
 
     @Synchronized
-    private fun entriesForPolicy(nowMs: Long): List<AudioCacheEntry> {
-        val d = dir() ?: return emptyList()
-        return d.listFiles().orEmpty().mapNotNull { f ->
-            when {
-                f.name.endsWith(".audio") -> {
-                    val id = f.name.removeSuffix(".audio")
-                    AudioCacheEntry(
-                        id, f.length(), meta[id]?.totalBytes ?: f.length(),
-                        complete = true, f.lastModified(),
-                        meta[id]?.lastAccessedMs ?: f.lastModified()
-                    )
-                }
-
-                f.name.endsWith(".part") -> {
-                    val id = f.name.removeSuffix(".part")
-                    AudioCacheEntry(
-                        id, f.length(), meta[id]?.totalBytes ?: 0L,
-                        complete = false, f.lastModified(),
-                        meta[id]?.lastAccessedMs ?: f.lastModified()
-                    )
-                }
-
-                else -> null
-            }
+    private fun entriesForPolicy(): List<AudioCacheEntry> {
+        val files = dir()?.listFiles().orEmpty().filter { it.extension in setOf("audio", "part", "span") }
+        return files.groupBy { it.name.substringBefore('.') }.map { (id, parts) ->
+            val complete = parts.firstOrNull { it.extension == "audio" }
+            val modified = parts.maxOf { it.lastModified() }
+            AudioCacheEntry(id, parts.sumOf { it.length() }, meta[id]?.totalBytes ?: complete?.length() ?: 0L,
+                complete != null, modified, meta[id]?.lastAccessedMs ?: modified)
         }
     }
 
