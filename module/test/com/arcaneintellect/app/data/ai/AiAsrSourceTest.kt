@@ -2,7 +2,11 @@ package com.arcaneintellect.app.data.ai
 
 import com.arcaneintellect.app.data.model.Track
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
 
 /**
  * ASR 音频来源选择的回归测试。
@@ -13,6 +17,9 @@ import org.junit.Test
  * 缓存有效性校验（isFile && length>0）是内联的 takeIf，见 AiAsrCoordinator.startInternal。
  */
 class AiAsrSourceTest {
+
+    @get:Rule
+    val tmp = TemporaryFolder()
 
     private fun track(
         stream: String? = null,
@@ -55,5 +62,55 @@ class AiAsrSourceTest {
     fun `download URL 为空白时同样返回空串`() {
         val t = track(stream = "", download = "\t")
         assertEquals("", AiAsrCoordinator.firstAvailableUrl(t))
+    }
+
+    // ── resolveAudioFile（音频来源选择）──
+
+    private fun fileWithSize(name: String, size: Long): File {
+        val f = File(tmp.root, name)
+        f.writeBytes(ByteArray(size.toInt()))
+        return f
+    }
+
+    @Test
+    fun `已下载文件优先于任何缓存`() {
+        val local = fileWithSize("local.mp3", 2048)
+        val complete = fileWithSize("complete.audio", 4096)
+        assertEquals(local, AiAsrCoordinator.resolveAudioFile(local, complete, null))
+    }
+
+    @Test
+    fun `无已下载文件时用完整缓存`() {
+        val complete = fileWithSize("complete.audio", 4096)
+        val part = fileWithSize("part.part", 1024L * 1024L)
+        assertEquals(complete, AiAsrCoordinator.resolveAudioFile(null, complete, part))
+    }
+
+    @Test
+    fun `完整缓存不存在时用稳定且足够大的 part`() {
+        val part = fileWithSize("part.part", 3L * 1024L * 1024L)
+        part.setLastModified(System.currentTimeMillis() - 5_000L)
+        assertEquals(part, AiAsrCoordinator.resolveAudioFile(null, null, part))
+    }
+
+    @Test
+    fun `正在写入的 part 也能用，由调用方复制快照避免并发读写`() {
+        val part = fileWithSize("part.part", 3L * 1024L * 1024L)
+        part.setLastModified(System.currentTimeMillis()) // 正在播放写入中
+        assertEquals(part, AiAsrCoordinator.resolveAudioFile(null, null, part))
+    }
+
+    @Test
+    fun `太小的 part 不能用`() {
+        val part = fileWithSize("part.part", 512L)
+        part.setLastModified(System.currentTimeMillis() - 5_000L)
+        assertNull(AiAsrCoordinator.resolveAudioFile(null, null, part))
+    }
+
+    @Test
+    fun `空文件或不存在的文件一律跳过`() {
+        val empty = fileWithSize("empty.mp3", 0)
+        val missing = File(tmp.root, "missing.mp3")
+        assertNull(AiAsrCoordinator.resolveAudioFile(empty, null, missing))
     }
 }

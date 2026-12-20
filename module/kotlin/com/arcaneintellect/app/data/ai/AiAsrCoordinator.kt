@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
@@ -51,6 +52,8 @@ object AiAsrCoordinator {
 
     private const val AUTO_RETRY_INTERVAL_MS = 30_000L
     private const val SOURCE_TITLE_AI = "AI 识别"
+    /** 整首音频下载的兜底超时（网络极慢时避免无限卡在「正在获取音频」） */
+    private const val DOWNLOAD_TIMEOUT_MS = 10 * 60_000L
 
     @Volatile
     private var appContext: Context? = null
@@ -77,6 +80,27 @@ object AiAsrCoordinator {
         val download = track.mediaDownloadUrl
         if (!download.isNullOrBlank()) return download
         return "" // hash 推导的 URL 需要 api 实例，这里不猜；交给 downloadToFile 兜底
+    }
+
+    /**
+     * 从候选来源里挑出可用于 ASR 的音频文件（纯函数，便于单测）。
+     * 优先级：已下载文件 > 完整缓存 > 足够大的 .part 缓存。
+     *
+     * `.part` 是播放器边播边写的临时文件（播放中点识别时 `.audio` 还不存在）。
+     * 它按序追加、length 反映真实已下载量，所以即使正在写入也能用——
+     * 调用方会把它复制成快照再解码，避免并发读写。这里只要求长度 >= 1MB，
+     * 太短的片段识别不出内容。
+     */
+    internal fun resolveAudioFile(
+        local: File?,
+        complete: File?,
+        part: File?,
+        minPartBytes: Long = 1L * 1024L * 1024L
+    ): File? {
+        if (local != null && local.isFile && local.length() > 0L) return local
+        if (complete != null && complete.isFile && complete.length() > 0L) return complete
+        if (part != null && part.isFile && part.length() >= minPartBytes) return part
+        return null
     }
 
     fun init(context: Context) {
@@ -221,15 +245,20 @@ object AiAsrCoordinator {
                 // 不存在的 .audio 当成有效缓存，导致「音频文件不存在或为空」且永远走不到
                 // 远程下载兜底（表现为大量曲目识别失败）。
                 val local = DownloadSources.localFileFor(workId, track.path)
-                val cached = if (local != null) null else {
-                    // 缓存 id 必须与 AudioController 写入时一致：
-                    // idFor(url.orEmpty().ifBlank { track.path })。URL 为空时用 track.path 兜底，
-                    // 这样「无 URL 但播放过」的曲目也能复用缓存，而不是直接判定失败。
-                    val cacheKey = firstAvailableUrl(track).ifBlank { track.path }
-                    runCatching { AudioController.cacheStore.completeFile(AudioCacheStore.idFor(cacheKey)) }
-                        .getOrNull()
-                        ?.takeIf { it.isFile && it.length() > 0L }
-                }
+                val cacheKey = if (local == null) firstAvailableUrl(track).ifBlank { track.path } else ""
+                val cacheId = if (local == null) AudioCacheStore.idFor(cacheKey) else ""
+                // 缓存 id 必须与 AudioController 写入时一致：
+                // idFor(url.orEmpty().ifBlank { track.path })。URL 为空时用 track.path 兜底，
+                // 这样「无 URL 但播放过」的曲目也能复用缓存，而不是直接判定失败。
+                val complete = if (local == null) {
+                    runCatching { AudioController.cacheStore.completeFile(cacheId) }.getOrNull()
+                } else null
+                val partial = if (local == null && complete == null) {
+                    runCatching { AudioController.cacheStore.partFile(cacheId) }.getOrNull()
+                } else null
+                // 完整缓存优先；其次用足够大的 .part（播放中点识别时 .audio 还不存在，
+                // 复用 .part 避免整首重新下载）。.part 会被复制成快照再解码，避免并发读写。
+                val cached = resolveAudioFile(local, complete, partial)
                 val audioFile: File = when {
                     local != null -> local
                     cached != null -> cached
@@ -240,19 +269,56 @@ object AiAsrCoordinator {
                         // 上次残留的空/半截文件不能复用，先删掉再下。
                         if (target.exists()) runCatching { target.delete() }
                         update(k, AsrState(Phase.DECODING, 0, "正在获取音频…"))
-                        AsmrRepository.downloadToFile(track, target) { done, total ->
-                            if (total > 0L) {
-                                val pct = (done * 15L / total).toInt().coerceIn(0, 15)
-                                update(k, AsrState(Phase.DECODING, pct, "正在获取音频…"))
+                        var lastBytesReport = -1L
+                        // 整首音频可能上百 MB，网络慢时耗时很长。加一道超时保护：超过
+                        // DOWNLOAD_TIMEOUT_MS 仍没下完就明确报错，避免"永远卡住"。
+                        // 超时会取消内部下载，.part 保留供下次续传。
+                        val downloaded = withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) {
+                            AsmrRepository.downloadToFile(track, target) { done, total ->
+                                if (total > 0L) {
+                                    val pct = (done * 15L / total).toInt().coerceIn(0, 15)
+                                    update(k, AsrState(Phase.DECODING, pct, "正在获取音频…"))
+                                } else {
+                                    // 服务端不返回 Content-Length 时 total=0：百分比永远是 0%，
+                                    // 用户会以为卡死。改为报告已下载字节数，至少能看到在动。
+                                    val mb = done / (1024L * 1024L)
+                                    if (mb != lastBytesReport) {
+                                        lastBytesReport = mb
+                                        update(k, AsrState(Phase.DECODING, 0, "正在获取音频（${mb} MB）"))
+                                    }
+                                }
                             }
+                        }
+                        if (downloaded == null) {
+                            throw AiAudioDecoder.UnsupportedAudioException(
+                                "音频获取超时，请检查网络后重试（已下载部分会保留，下次继续）"
+                            )
                         }
                         // 下载接口可能静默失败（返回 0 字节），这里兜底校验，给出明确错误。
                         if (!target.isFile || target.length() <= 0L) {
                             throw AiAudioDecoder.UnsupportedAudioException("音频下载失败或为空，请检查网络后重试")
                         }
+                        // 下载完成，进入解码阶段前把进度推到 15%，避免用户看到 0% 卡住。
+                        update(k, AsrState(Phase.DECODING, 15, "正在识别音频…"))
                         target
                     }
                 }
+
+                // 若选中了正在被播放器写入的 .part，先复制成快照再解码，避免并发读写
+                // 导致半个帧损坏。复制到 length() 为止即可，正在写入的部分读不到。
+                val decodeSource = if (partial != null && audioFile === partial) {
+                    val dir = File(ctx.cacheDir, "ai/src").apply { mkdirs() }
+                    val snapshot = File(dir, "$workId-" + AiLyricsTextStore.trackHash(track.path) + "-snap.tmp")
+                    remoteTemp = snapshot
+                    update(k, AsrState(Phase.DECODING, 0, "正在准备音频…"))
+                    partial.inputStream().use { input ->
+                        snapshot.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                    }
+                    if (!snapshot.isFile || snapshot.length() <= 0L) {
+                        throw AiAudioDecoder.UnsupportedAudioException("音频缓存读取失败，请重试")
+                    }
+                    snapshot
+                } else audioFile
 
                 // ② 解码为 16k mono PCM 文件
                 val pcmDir = File(ctx.cacheDir, "ai/pcm").apply { mkdirs() }
@@ -260,7 +326,7 @@ object AiAsrCoordinator {
                 pcmFile = pcm
                 var lastPct = -1
                 AiAudioDecoder.decodeToPcm16k(
-                    source = audioFile,
+                    source = decodeSource,
                     outPcm = pcm,
                     onProgress = { pct ->
                         if (pct >= lastPct + 2 || pct == 100) {
